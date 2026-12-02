@@ -49,6 +49,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.delay
 
 data class E8SourceConfig(
     val firstFrameTimeoutMs: Long = 3_000L,
@@ -404,6 +405,9 @@ class E8SourceImpl(
                         break
                     }
                 }
+                // A protocol adapter may return immediately (e.g. a buffered frame or a test
+                // transport). Yield so collectors, cancellation and lifecycle work can progress.
+                if (isActive && sessionManager.isSessionActive(session.id)) delay(1)
             }
 
             if (terminalErrorCode != null && sessionManager.isSessionActive(session.id)) {
@@ -481,12 +485,14 @@ class E8SourceImpl(
 
         val callerJob = currentCoroutineContext()[Job]
         streamJob?.let { job ->
-            if (job != callerJob) job.cancelAndJoin() else job.cancel()
+            // Terminal stream errors run cleanup from the stream job itself. Cancelling that
+            // same job makes the following suspending detach cleanup throw before USB close.
+            if (job != callerJob) job.cancelAndJoin()
         }
         streamJob = null
 
         detachWatcherJob?.let { job ->
-            if (job != callerJob) job.cancelAndJoin() else job.cancel()
+            if (job != callerJob) job.cancelAndJoin()
         }
         detachWatcherJob = null
 

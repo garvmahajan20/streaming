@@ -1,0 +1,61 @@
+package com.pairedcapture.app
+
+import com.streaming.capture.api.*
+import java.io.File
+import java.time.Instant
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class CaptureStoreTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun commitCreatesOneReadableMediaEntryAfterRestart() = runBlocking {
+        val root = File(temporary.root, "captures")
+        val store = CaptureStore(root)
+        val committed = store.save(pair(), SourceMode.USB, StudyMetadata("study", null, null), false) { }
+
+        assertTrue(committed.thermal.file.isFile)
+        assertTrue(committed.visible.file.isFile)
+        assertEquals(1, store.list().size)
+        val restarted = CaptureStore(root)
+        val recovered = restarted.recoverAndList()
+        assertEquals(1, recovered.size)
+        assertEquals(PhysicalSourceId.FLIR_E8_THERMAL_UVC, recovered.single().thermal.sourceIdentity)
+        assertEquals(AcquisitionType.CAMERAX_STILL, recovered.single().visible.acquisitionType)
+        assertEquals(byteArrayOf(1, 2, 3).toList(), recovered.single().thermal.file.readBytes().toList())
+    }
+
+    @Test fun failedSecondOriginalWriteRollsBackAndRecoveryPublishesNothing() = runBlocking {
+        val root = File(temporary.root, "rollback")
+        val store = CaptureStore(root)
+        val failure = runCatching {
+            store.save(pair(), SourceMode.USB, StudyMetadata("", null, null), true) { }
+        }.exceptionOrNull()
+
+        assertTrue(failure is CaptureException)
+        assertTrue(store.recoverAndList().isEmpty())
+        assertFalse(root.listFiles().orEmpty().any { !it.name.startsWith(".") })
+    }
+
+    private fun pair(): CapturePair {
+        val thermal = OriginalImage(
+            OwnedBytes(byteArrayOf(1, 2, 3)), Feed.THERMAL, ImageFormat("NV21", 2, 2, 0),
+            FrameTiming(100, ANDROID_ARRIVAL_CLOCK), "thermal.bin", "AUSBC callback",
+            sourceIdentity = PhysicalSourceId.FLIR_E8_THERMAL_UVC,
+            acquisitionType = AcquisitionType.UVC_CALLBACK_PAYLOAD
+        )
+        val visible = OriginalImage(
+            OwnedBytes(byteArrayOf(4, 5, 6)), Feed.VISIBLE, ImageFormat("JPEG", 2, 2, 90),
+            FrameTiming(110, ANDROID_ARRIVAL_CLOCK), "visible.jpg", "CameraX ImageCapture",
+            sourceIdentity = PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB,
+            acquisitionType = AcquisitionType.CAMERAX_STILL
+        )
+        return CapturePair(thermal, visible, "shared-session", Instant.parse("2026-12-02T00:00:00Z"),
+            PairMethod.NEAREST_FRESH, 10, 50, 40, captureRequestId = "request-1")
+    }
+}

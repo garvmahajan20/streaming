@@ -203,7 +203,9 @@ object FlirImageImporter {
             data[tiffStart] == 0x4D.toByte() && data[tiffStart + 1] == 0x4D.toByte() -> ByteOrder.BIG_ENDIAN
             else -> return null
         }
-        val buf = ByteBuffer.wrap(data, tiffStart, tiffLength).order(order)
+        // wrap(array, offset, length) retains absolute indices into the full array;
+        // slice so TIFF offsets are correctly interpreted relative to the TIFF header.
+        val buf = ByteBuffer.wrap(data, tiffStart, tiffLength).slice().order(order)
         val ifd0Offset = buf.getInt(4)
         if (ifd0Offset < 8 || ifd0Offset + 2 > tiffLength) return null
 

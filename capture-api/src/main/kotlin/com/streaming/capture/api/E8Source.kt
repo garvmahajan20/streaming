@@ -14,6 +14,8 @@ interface E8Source {
 }
 
 enum class Feed { THERMAL, VISIBLE, MSX }
+enum class PhysicalSourceId { FLIR_E8_THERMAL_UVC, ANDROID_PHONE_REAR_CAMERA_RGB, UNKNOWN }
+enum class AcquisitionType { UVC_CALLBACK_PAYLOAD, CAMERAX_PREVIEW_FRAME, CAMERAX_STILL, IMPORTED_ORIGINAL, DISPLAY_DERIVATIVE }
 enum class SourceMode { SIMULATED, REPLAY, USB }
 enum class Stage { DISCONNECTED, ENUMERATION, PERMISSION, OPEN, CLAIM, NEGOTIATION, START, STREAMING, CAPTURE, STORAGE }
 enum class PairMethod { DEVICE_ASSOCIATED, NEAREST_FRESH }
@@ -23,7 +25,8 @@ enum class Code {
     STREAM_START_FAILED, STREAM_FIRST_FRAME_TIMEOUT, USB_DISCONNECTED, SESSION_CHANGED,
     FRAME_FORMAT_UNSUPPORTED, FRAME_DECODE_FAILED, STREAM_STALLED, PREVIEW_RENDER_FAILED,
     PAIR_UNAVAILABLE, PAIR_TOO_FAR_APART, CAPTURE_WRITE_FAILED, UNEXPECTED_FAILURE,
-    THERMAL_RENDERED_ONLY, MSX_MODE_ACTIVE
+    THERMAL_RENDERED_ONLY, MSX_MODE_ACTIVE, PHONE_CAMERA_PERMISSION_REQUIRED,
+    PHONE_CAMERA_START_FAILED, PHONE_STILL_CAPTURE_FAILED
 }
 
 data class Capabilities(
@@ -124,7 +127,10 @@ data class PreviewFrame(
     val format: ImageFormat,
     val timing: FrameTiming,
     val session: String,
-    val sequence: Long
+    val sequence: Long,
+    val sourceIdentity: PhysicalSourceId = if (feed == Feed.VISIBLE) PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB else PhysicalSourceId.FLIR_E8_THERMAL_UVC,
+    val sourceGeneration: Long = 0L,
+    val acquisitionType: AcquisitionType = if (feed == Feed.VISIBLE) AcquisitionType.CAMERAX_PREVIEW_FRAME else AcquisitionType.UVC_CALLBACK_PAYLOAD
 ) {
     /** The transport branch uses the channel name and the session identifier directly. */
     val source: String get() = feed.name
@@ -147,7 +153,9 @@ data class OriginalImage(
     val filename: String,
     val cameraMode: String,
     val calibration: Map<String, String> = emptyMap(),
-    val units: String? = null
+    val units: String? = null,
+    val sourceIdentity: PhysicalSourceId = if (source == Feed.VISIBLE) PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB else PhysicalSourceId.FLIR_E8_THERMAL_UVC,
+    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL
 )
 
 data class CameraContainer(val filename: String, val bytes: OwnedBytes)
@@ -162,7 +170,8 @@ data class CapturePair(
     val thermalAgeNanos: Long?,
     val visibleAgeNanos: Long?,
     val container: CameraContainer? = null,
-    val fixtureOrigin: String? = null
+    val fixtureOrigin: String? = null,
+    val captureRequestId: String = java.util.UUID.randomUUID().toString()
 ) {
     constructor(thermal: PreviewFrame, visible: PreviewFrame, capturedAtMonotonicNanos: Long) : this(
         thermal = thermal.original("E8 thermal"),
@@ -178,7 +187,7 @@ data class CapturePair(
     }
 }
 
-fun PreviewFrame.original(cameraMode: String): OriginalImage {
+fun PreviewFrame.original(cameraMode: String, type: AcquisitionType = acquisitionType): OriginalImage {
     val extension = when (format.encoding.uppercase(java.util.Locale.ROOT)) {
         "JPEG", "JPG" -> "jpg"
         "PNG" -> "png"
@@ -187,5 +196,6 @@ fun PreviewFrame.original(cameraMode: String): OriginalImage {
         "TIFF", "TIF" -> "tif"
         else -> "bin"
     }
-    return OriginalImage(pixels, feed, format, timing, "${feed.name.lowercase(java.util.Locale.ROOT)}.$extension", cameraMode)
+    return OriginalImage(pixels, feed, format, timing, "${feed.name.lowercase(java.util.Locale.ROOT)}.$extension", cameraMode,
+        sourceIdentity = sourceIdentity, acquisitionType = type)
 }

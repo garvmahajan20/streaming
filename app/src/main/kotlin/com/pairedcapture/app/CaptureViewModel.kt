@@ -3,6 +3,8 @@ package com.pairedcapture.app
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -90,6 +92,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         sourceOrNull()?.let { active ->
             kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
                 kotlinx.coroutines.withTimeoutOrNull(3_000) { runCatching { active.disconnect() } }
+                (active as? SourceShutdown)?.shutdown()
             }
         }
     }
@@ -159,6 +162,29 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         publish()
     }
 
+    fun cameraPermissionGranted(granted: Boolean) {
+        val active = sourceOrNull() ?: return
+        if (!granted) {
+            record(DiagnosticEvent(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, current.session, null,
+                "Android rear camera permission was denied; USB diagnostics remain available."))
+            return
+        }
+        val session = current.session ?: return
+        if (active is PhoneCameraSession) viewModelScope.launch {
+            active.startPhoneCamera(session)
+        }
+    }
+
+    fun appForegrounded(foreground: Boolean) {
+        val active = sourceOrNull() as? PhoneCameraSession ?: return
+        val session = current.session ?: return
+        viewModelScope.launch {
+            if (foreground) {
+                active.startPhoneCamera(session)
+            } else if (!foreground) active.stopPhoneCamera()
+        }
+    }
+
     fun capture(study: StudyMetadata) {
         if (!ready || changing || busy != null || !::source.isInitialized) return
         syncState(source.state.value)
@@ -175,13 +201,9 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         activeNotice = null
         busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val candidate = if (mode == SourceMode.USB && !current.capabilities.pairedStill) {
-                    val thermal = checkNotNull(assessment.thermal)
-                    val visible = checkNotNull(assessment.visible)
-                    CapturePair(thermal.original("E8 thermal"), visible.original("E8 visible RGB"), session,
-                        java.time.Instant.now(), PairMethod.NEAREST_FRESH, assessment.offset,
-                        assessment.thermalAge, assessment.visibleAge)
-                } else source.capturePair()
+                // Each concrete source owns acquisition; USB always combines an eligible UVC frame
+                // with a genuine CameraX ImageCapture still.
+                val candidate = source.capturePair()
                 val pair = validatePair(candidate, session)
                 lastPair = pair
                 val entry = store.save(pair, mode, study, failSecond) { requireSession(session) }
@@ -332,6 +354,11 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         val offset = if (thermalAge != null && visibleAge != null) abs(thermalAge - visibleAge) else null
         val code = when {
             pair.session != session || pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE ||
+                (current.mode == SourceMode.USB && pair.thermal.sourceIdentity != PhysicalSourceId.FLIR_E8_THERMAL_UVC) ||
+                (current.mode == SourceMode.USB && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB) ||
+                (current.mode == SourceMode.USB && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD) ||
+                (current.mode == SourceMode.USB && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL) ||
+                pair.captureRequestId.isBlank() ||
                 pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
                 thermalAge == null || visibleAge == null ||
                 thermalAge > MAX_AGE_NANOS || visibleAge > MAX_AGE_NANOS -> Code.PAIR_UNAVAILABLE
@@ -505,6 +532,15 @@ private fun now(): Long = SystemClock.elapsedRealtimeNanos()
 
 private fun decode(frame: PreviewFrame): Bitmap {
     val bytes = frame.pixels.copy()
+    if (frame.format.encoding.equals("NV21", ignoreCase = true)) {
+        require(bytes.size == frame.format.width * frame.format.height * 3 / 2) { "Malformed NV21 callback length" }
+        val encoded = java.io.ByteArrayOutputStream()
+        check(YuvImage(bytes, android.graphics.ImageFormat.NV21, frame.format.width, frame.format.height, null)
+            .compressToJpeg(Rect(0, 0, frame.format.width, frame.format.height), 90, encoded)) { "NV21 display conversion failed" }
+        return checkNotNull(BitmapFactory.decodeByteArray(encoded.toByteArray(), 0, encoded.size())) {
+            "Converted UVC callback was not decodable"
+        }
+    }
     if (frame.format.encoding.uppercase(java.util.Locale.ROOT) !in setOf("PNG", "JPEG", "JPG", "WEBP", "BMP")) {
         throw UnsupportedOperationException("No decoder for ${frame.format.encoding}")
     }

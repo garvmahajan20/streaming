@@ -3,6 +3,8 @@ package com.pairedcapture.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -13,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -82,7 +85,16 @@ private fun CaptureApp(model: CaptureViewModel) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.cameraPermissionGranted(it)
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+    LaunchedEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        } else model.cameraPermissionGranted(true)
+    }
     var reportToWrite by rememberSaveable { mutableStateOf<String?>(null) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val body = reportToWrite
@@ -115,6 +127,19 @@ private fun CaptureApp(model: CaptureViewModel) {
             lifecycle.removeObserver(observer)
             model.setPreviewScreen(false)
         }
+    }
+
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> model.appForegrounded(true)
+                Lifecycle.Event.ON_PAUSE -> model.appForegrounded(false)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) model.appForegrounded(true)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     BackHandler(page == Page.MEDIA && selected != null) { selected = null }
@@ -199,7 +224,8 @@ private fun CaptureScreen(
     var options by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val pane: @Composable (Modifier, Feed, Picture?, Boolean) -> Unit = { modifier, feed, picture, stale ->
-            PreviewPane(modifier, "$fixtureLabel ${feed.label()}", picture, stale) {
+            val sourceLabel = if (ui.mode == SourceMode.USB && feed == Feed.VISIBLE) "Android phone rear RGB" else "$fixtureLabel ${feed.label()}"
+            PreviewPane(modifier, sourceLabel, picture, stale) {
                 model.displayed(feed, it.frame.session, it.frame.sequence)
             }
         }

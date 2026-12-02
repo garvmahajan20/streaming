@@ -184,6 +184,9 @@ internal fun Code.notice(feed: Feed?): Notice {
         Code.UNEXPECTED_FAILURE -> Notice("The operation failed unexpectedly.", "Check the stage and report ID in Diagnostics.")
         Code.THERMAL_RENDERED_ONLY -> Notice("Rendered thermal image. Calibrated temperatures are unverified.")
         Code.MSX_MODE_ACTIVE -> Notice("MSX composite active.", "Use separate source modes for paired capture.")
+        Code.PHONE_CAMERA_PERMISSION_REQUIRED -> Notice("Android rear camera permission is required for RGB capture.", "Grant CAMERA access and retry the phone camera.")
+        Code.PHONE_CAMERA_START_FAILED -> Notice("The Android rear camera did not start.", "Check CameraX diagnostics and retry.")
+        Code.PHONE_STILL_CAPTURE_FAILED -> Notice("The Android rear camera still could not be captured.", "Wait for the RGB camera to become ready and retry.")
     }
 }
 

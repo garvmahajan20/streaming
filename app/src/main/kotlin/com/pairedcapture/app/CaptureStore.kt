@@ -11,7 +11,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal data class StudyMetadata(val anonymousSession: String, val handSide: String?, val closedFist: Boolean?)
-internal data class SavedImage(val file: File, val format: ImageFormat, val mode: String)
+internal data class SavedImage(
+    val file: File,
+    val format: ImageFormat,
+    val mode: String,
+    val sourceIdentity: PhysicalSourceId = PhysicalSourceId.UNKNOWN,
+    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL
+)
 internal data class MediaEntry(
     val id: String,
     val date: String,
@@ -42,6 +48,7 @@ internal class CaptureStore(private val root: File) {
         val id = UUID.randomUUID().toString()
         val pending = File(root, ".pending-$id")
         val destination = File(root, id)
+        var moved = false
         try {
             withContext(Dispatchers.IO) {
                 val thermalName = safeName(pair.thermal.filename)
@@ -67,6 +74,7 @@ internal class CaptureStore(private val root: File) {
                     put("id", id)
                     put("sourceMode", mode.name)
                     put("session", pair.session)
+                    put("captureRequestId", pair.captureRequestId)
                     put("acquiredAt", pair.acquiredAt.toString())
                     put("pairMethod", pair.method.name)
                     put("differenceNanos", pair.differenceNanos ?: JSONObject.NULL)
@@ -76,6 +84,7 @@ internal class CaptureStore(private val root: File) {
                     put("fixtureOrigin", pair.fixtureOrigin ?: JSONObject.NULL)
                     put("appVersion", BuildConfig.VERSION_NAME)
                     put("androidArrivalIncludesTransportDelay", true)
+                    put("hardwareSynchronizedExposure", false)
                     if (study.anonymousSession.isNotBlank()) put("anonymousResearchSession", study.anonymousSession)
                     study.handSide?.let { put("handSide", it) }
                     study.closedFist?.let { put("closedFist", it) }
@@ -84,8 +93,10 @@ internal class CaptureStore(private val root: File) {
             }
             // The caller serializes this boundary with UI connection changes.
             requireCurrentSession()
-            write(pair, "commit") { Files.move(pending.toPath(), destination.toPath(), ATOMIC_MOVE) }
-            return read(destination)
+            write(pair, "commit") { Files.move(pending.toPath(), destination.toPath(), ATOMIC_MOVE); moved = true }
+            val entry = read(destination)
+            moved = false
+            return entry
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: CaptureException) {
@@ -94,6 +105,7 @@ internal class CaptureStore(private val root: File) {
             throw failure(pair, "capture metadata", e)
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { pending.deleteRecursively() }
+            if (moved) withContext(NonCancellable + Dispatchers.IO) { destination.deleteRecursively() }
         }
     }
 
@@ -104,8 +116,12 @@ internal class CaptureStore(private val root: File) {
             val obj = manifest.getJSONObject(key)
             val file = File(directory, safeName(obj.getString("filename")))
             check(file.isFile && file.length() > 0)
+            val identity = runCatching { PhysicalSourceId.valueOf(obj.optString("sourceIdentity")) }.getOrDefault(
+                if (key == "visible") PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB else PhysicalSourceId.FLIR_E8_THERMAL_UVC)
+            val acquisition = runCatching { AcquisitionType.valueOf(obj.optString("acquisitionType")) }
+                .getOrDefault(AcquisitionType.IMPORTED_ORIGINAL)
             return SavedImage(file, ImageFormat(obj.getString("encoding"), obj.getInt("width"),
-                obj.getInt("height"), obj.getInt("orientationDegrees")), obj.getString("cameraMode"))
+                obj.getInt("height"), obj.getInt("orientationDegrees")), obj.getString("cameraMode"), identity, acquisition)
         }
         if (!manifest.isNull("cameraContainer")) {
             check(File(directory, safeName(manifest.getString("cameraContainer"))).isFile)
@@ -117,6 +133,8 @@ internal class CaptureStore(private val root: File) {
     private fun OriginalImage.json(name: String, age: Long?) = JSONObject().apply {
         put("filename", name)
         put("source", source.name)
+        put("sourceIdentity", sourceIdentity.name)
+        put("acquisitionType", acquisitionType.name)
         put("encoding", format.encoding)
         put("width", format.width)
         put("height", format.height)
