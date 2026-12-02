@@ -9,6 +9,8 @@ import android.graphics.YuvImage
 import android.os.SystemClock
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
@@ -25,19 +27,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * Captures live RGB frames from the Android phone's rear camera via CameraX
- * and emits them as PreviewFrame(Feed.VISIBLE) for the right pane.
+ * Captures live RGB preview frames (ImageAnalysis) and genuine still photographs
+ * (ImageCapture) from the Android phone's rear camera via CameraX.
  */
 internal class PhoneCameraRgbSource(context: Context) {
 
     private val appContext = context.applicationContext
-    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val sequence = AtomicLong(0L)
 
     private val _frames = MutableSharedFlow<PreviewFrame>(extraBufferCapacity = 4)
@@ -49,6 +54,9 @@ internal class PhoneCameraRgbSource(context: Context) {
     @Volatile
     private var cameraProvider: ProcessCameraProvider? = null
 
+    @Volatile
+    private var imageCapture: ImageCapture? = null
+
     private val lifecycleOwner = object : LifecycleOwner {
         val registry = LifecycleRegistry(this)
         override val lifecycle: Lifecycle get() = registry
@@ -59,7 +67,9 @@ internal class PhoneCameraRgbSource(context: Context) {
             PackageManager.PERMISSION_GRANTED
 
     suspend fun start(sessionId: String) {
-        if (!hasCameraPermission()) return
+        if (!hasCameraPermission()) {
+            throw SecurityException("CAMERA permission not granted for PhoneCameraRgbSource")
+        }
         activeSessionId = sessionId
         val provider = withContext(Dispatchers.Main) {
             lifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
@@ -72,7 +82,12 @@ internal class PhoneCameraRgbSource(context: Context) {
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
 
-        analysis.setAnalyzer(analysisExecutor) { image ->
+        val capture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        imageCapture = capture
+
+        analysis.setAnalyzer(cameraExecutor) { image ->
             try {
                 val currentSession = activeSessionId
                 if (currentSession != null) {
@@ -109,37 +124,112 @@ internal class PhoneCameraRgbSource(context: Context) {
             provider.bindToLifecycle(
                 lifecycleOwner,
                 CameraSelector.DEFAULT_BACK_CAMERA,
-                analysis
+                analysis,
+                capture
+            )
+        }
+    }
+
+    suspend fun captureStillFrame(sessionId: String): PreviewFrame {
+        val capture = imageCapture
+            ?: throw IllegalStateException("PhoneCameraRgbSource ImageCapture is not bound")
+        if (activeSessionId != sessionId) {
+            throw IllegalStateException("PhoneCameraRgbSource session mismatch")
+        }
+
+        return suspendCancellableCoroutine { continuation ->
+            capture.takePicture(
+                cameraExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        try {
+                            val nowNanos = SystemClock.elapsedRealtimeNanos()
+                            val buffer = image.planes.firstOrNull()?.buffer
+                            val bytes = if (buffer != null) {
+                                ByteArray(buffer.remaining()).also { buffer.get(it) }
+                            } else {
+                                ByteArray(0)
+                            }
+                            continuation.resume(
+                                PreviewFrame(
+                                    pixels = OwnedBytes(bytes),
+                                    feed = Feed.VISIBLE,
+                                    format = ImageFormat(
+                                        encoding = "JPEG",
+                                        width = image.width,
+                                        height = image.height,
+                                        orientationDegrees = image.imageInfo.rotationDegrees
+                                    ),
+                                    timing = FrameTiming(
+                                        arrivalNanos = nowNanos,
+                                        arrivalClock = ANDROID_ARRIVAL_CLOCK
+                                    ),
+                                    session = sessionId,
+                                    sequence = sequence.incrementAndGet()
+                                )
+                            )
+                        } finally {
+                            image.close()
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        continuation.resumeWithException(exception)
+                    }
+                }
             )
         }
     }
 
     suspend fun stop() {
         activeSessionId = null
+        imageCapture = null
         withContext(Dispatchers.Main) {
             cameraProvider?.unbindAll()
             lifecycleOwner.registry.currentState = Lifecycle.State.CREATED
         }
     }
 
+    fun shutdown() {
+        cameraExecutor.shutdown()
+    }
+
     private fun imageProxyToJpeg(image: ImageProxy): ByteArray? {
         if (image.format != AndroidImageFormat.YUV_420_888 || image.planes.size < 3) return null
-        val yBuffer = image.planes[0].buffer
-        val uBuffer = image.planes[1].buffer
-        val vBuffer = image.planes[2].buffer
+        val width = image.width
+        val height = image.height
+        val nv21 = ByteArray(width * height * 3 / 2)
 
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
 
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        var pos = 0
+        for (row in 0 until height) {
+            val rowStart = row * yPlane.rowStride
+            for (col in 0 until width) {
+                nv21[pos++] = yBuf.get(rowStart + col * yPlane.pixelStride)
+            }
+        }
+
+        val chromaHeight = height / 2
+        val chromaWidth = width / 2
+        for (row in 0 until chromaHeight) {
+            val uRowStart = row * uPlane.rowStride
+            val vRowStart = row * vPlane.rowStride
+            for (col in 0 until chromaWidth) {
+                nv21[pos++] = vBuf.get(vRowStart + col * vPlane.pixelStride)
+                nv21[pos++] = uBuf.get(uRowStart + col * uPlane.pixelStride)
+            }
+        }
 
         val out = ByteArrayOutputStream()
-        val yuvImage = YuvImage(nv21, AndroidImageFormat.NV21, image.width, image.height, null)
-        yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), 85, out)
+        val yuvImage = YuvImage(nv21, AndroidImageFormat.NV21, width, height, null)
+        yuvImage.compressToJpeg(Rect(0, 0, width, height), 85, out)
         return out.toByteArray()
     }
 }
