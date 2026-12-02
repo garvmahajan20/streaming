@@ -11,6 +11,7 @@ import com.streaming.flir.e8.diagnostics.E8DiagnosticEvent
 import com.streaming.flir.e8.diagnostics.E8DiagnosticSink
 import com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink
 import com.streaming.flir.e8.diagnostics.UsbDiagnosticContext
+import com.streaming.flir.e8.diagnostics.UsbDiscoveryReport
 import com.streaming.flir.e8.protocol.DecodedE8Frame
 import com.streaming.flir.e8.protocol.E8Capabilities
 import com.streaming.flir.e8.protocol.E8ProtocolAdapter
@@ -140,12 +141,13 @@ class E8SourceImpl(
 
             val targetDevice = devices.firstOrNull { protocolAdapter.matchesDevice(it) }
             if (targetDevice == null) {
+                val summary = devices.joinToString(" | ") { UsbDiscoveryReport.describeDevice(it) }
                 failConnectionLocked(
                     session = session,
                     stage = DiagnosticStage.DEVICE_INSPECTION,
                     code = DiagnosticCode.USB_DEVICE_UNRECOGNIZED,
                     source = DiagnosticSource.USB_TRANSPORT,
-                    message = "No recognized FLIR E8 USB device found among ${devices.size} device(s)",
+                    message = "No recognized FLIR E8 USB device found among ${devices.size} device(s): $summary",
                     usbContext = devices.first().toDiagnosticContext()
                 )
                 return
