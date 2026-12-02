@@ -11,8 +11,8 @@ import com.streaming.flir.e8.diagnostics.E8DiagnosticSink
 import com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink
 import com.streaming.flir.e8.protocol.E8Capabilities
 import com.streaming.flir.e8.protocol.E8ProtocolAdapter
+import com.streaming.flir.e8.protocol.FlirUsbProtocolRouter
 import com.streaming.flir.e8.protocol.ProtocolNegotiationResult
-import com.streaming.flir.e8.protocol.UnimplementedE8ProtocolAdapter
 import com.streaming.flir.e8.session.MonotonicClock
 import com.streaming.flir.e8.usb.AndroidUsbTransport
 import com.streaming.flir.e8.usb.UsbConnection
@@ -28,13 +28,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 internal fun createUsbSource(context: Context): E8Source {
-    val vendor = BuildConfig.FLIR_E8_VENDOR_ID
-    val product = BuildConfig.FLIR_E8_PRODUCT_ID
-    val protocol = UnimplementedE8ProtocolAdapter(vendor.takeIf { it >= 0 }, product.takeIf { it >= 0 })
-    return UsbSource(context, object : E8ProtocolAdapter by protocol {
-        override fun matchesDevice(device: UsbDeviceInfo): Boolean =
-            vendor >= 0 && product >= 0 && protocol.matchesDevice(device)
-    })
+    val vendor = BuildConfig.FLIR_E8_VENDOR_ID.takeIf { it >= 0 }
+    val product = BuildConfig.FLIR_E8_PRODUCT_ID.takeIf { it >= 0 }
+    val protocol = FlirUsbProtocolRouter(vendor, product)
+    return UsbSource(context, protocol)
 }
 
 /** Relays the adapter's observed state and diagnostics to the app's full capture model. */
