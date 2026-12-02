@@ -1,0 +1,434 @@
+package com.pairedcapture.app
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.streaming.capture.api.*
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    private val captureModel: CaptureViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = palette) { CaptureApp(captureModel) }
+        }
+    }
+}
+
+private val palette = darkColorScheme(
+    primary = Color(0xFF80E2D1), onPrimary = Color(0xFF00382F),
+    background = Color(0xFF0D141A), surface = Color(0xFF151F28),
+    surfaceVariant = Color(0xFF243340), onSurface = Color(0xFFEEF5F9),
+    onSurfaceVariant = Color(0xFFB7C7D3),
+    tertiary = Color(0xFFFFB98D), outline = Color(0xFF435566)
+)
+
+private enum class Page(val label: String) { CAPTURE("Capture"), MEDIA("Media"), DIAGNOSTICS("Diagnostics") }
+
+@Composable
+private fun CaptureApp(model: CaptureViewModel) {
+    val ui by model.ui.collectAsStateWithLifecycle()
+    var page by rememberSaveable { mutableStateOf(Page.CAPTURE) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var anonymousSession by rememberSaveable { mutableStateOf("") }
+    var hand by rememberSaveable { mutableStateOf<String?>(null) }
+    var pose by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var reportToWrite by rememberSaveable { mutableStateOf<String?>(null) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val body = reportToWrite
+        reportToWrite = null
+        if (uri != null && body != null) {
+            scope.launch {
+                val status = try {
+                    withContext(Dispatchers.IO) {
+                        val stream = checkNotNull(context.contentResolver.openOutputStream(uri, "wt"))
+                        stream.use { it.write(body.encodeToByteArray()) }
+                    }
+                    "Diagnostic report exported"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    "Report could not be exported. ${e.message ?: "Choose another destination."}"
+                }
+                snackbar.showSnackbar(status)
+            }
+        }
+    }
+
+    DisposableEffect(page, lifecycle) {
+        val observer = LifecycleEventObserver { _, _ ->
+            model.setPreviewScreen(page == Page.CAPTURE && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        }
+        lifecycle.addObserver(observer)
+        model.setPreviewScreen(page == Page.CAPTURE && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        onDispose {
+            lifecycle.removeObserver(observer)
+            model.setPreviewScreen(false)
+        }
+    }
+
+    BackHandler(page == Page.MEDIA && selected != null) { selected = null }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            Surface(color = palette.surface, tonalElevation = 3.dp) {
+                Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Page.entries.forEach { tab ->
+                        TextButton(
+                            onClick = { page = tab },
+                            modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = if (page == tab) palette.primary else palette.onSurfaceVariant
+                            )
+                        ) { Text(tab.label, fontWeight = if (page == tab) FontWeight.Bold else FontWeight.Medium) }
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 17.dp, bottom = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("E8 Paired Capture", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(ui.mode.label(), color = palette.primary, style = MaterialTheme.typography.labelLarge)
+            }
+            HorizontalDivider(color = palette.outline)
+            when (page) {
+                Page.CAPTURE -> CaptureScreen(ui, model,
+                    anonymousSession, { anonymousSession = it.take(64) }, hand, { hand = it }, pose, { pose = it })
+                Page.MEDIA -> {
+                    val entry = ui.entries.firstOrNull { it.id == selected }
+                    if (entry != null) MediaDetail(entry, onBack = { selected = null })
+                    else MediaList(ui.entries) { selected = it.id }
+                }
+                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report,
+                    copy = {
+                        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        manager.setPrimaryClip(ClipData.newPlainText("E8 diagnostics", ui.report.summary()))
+                        scope.launch { snackbar.showSnackbar("Diagnostic summary copied") }
+                    },
+                    export = {
+                        reportToWrite = ui.report.json()
+                        export.launch("e8-diagnostics-${ui.report.state.mode.name.lowercase()}-${ui.report.id}.json")
+                    })
+            }
+        }
+    }
+}
+
+@Composable
+private fun CaptureScreen(
+    ui: CaptureUi,
+    model: CaptureViewModel,
+    anonymousSession: String,
+    updateSession: (String) -> Unit,
+    hand: String?,
+    updateHand: (String?) -> Unit,
+    pose: Boolean?,
+    updatePose: (Boolean?) -> Unit
+) {
+    var showFaults by rememberSaveable { mutableStateOf(false) }
+    var showStudy by rememberSaveable { mutableStateOf(false) }
+    val fixtureLabel = when (ui.mode) {
+        SourceMode.SIMULATED -> "Simulated"
+        SourceMode.REPLAY -> "Synthetic replay"
+        SourceMode.USB -> "E8"
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (BuildConfig.DEBUG) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                SourceMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = ui.mode == mode, enabled = !ui.changing && !ui.capturing,
+                        onClick = { model.changeMode(mode) },
+                        label = { Text(
+                            when (mode) {
+                                SourceMode.SIMULATED -> "Simulated"
+                                SourceMode.REPLAY -> "Replay"
+                                SourceMode.USB -> "E8 USB"
+                            }
+                        ) }
+                    )
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PreviewPane(Modifier.weight(1f), "$fixtureLabel Thermal", ui.thermal, ui.thermalStale,
+                onDisplay = { picture -> model.displayed(Feed.THERMAL, picture.frame.session, picture.frame.sequence) })
+            PreviewPane(Modifier.weight(1f), "$fixtureLabel Visible RGB", ui.visible, ui.visibleStale,
+                onDisplay = { picture -> model.displayed(Feed.VISIBLE, picture.frame.session, picture.frame.sequence) })
+        }
+        if (ui.mode != SourceMode.USB) {
+            Text("Rendered thermal fixture · Synthetic timestamps", color = palette.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        }
+        if (ui.mode == SourceMode.USB && ui.thermalRenderedOnly) {
+            Text(Code.THERMAL_RENDERED_ONLY.notice(Feed.THERMAL).observation, color = palette.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        }
+        ui.notice?.let {
+            Surface(color = palette.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(it.observation, fontWeight = FontWeight.SemiBold)
+                    ui.details?.let { details -> Text(details, style = MaterialTheme.typography.bodySmall) }
+                    it.action?.let { action -> Text(action, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = { model.capture(StudyMetadata(anonymousSession.trim(), hand, pose)) },
+                enabled = ui.enabled, modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+            ) { Text(if (ui.capturing) "Saving pair…" else "Capture pair") }
+            OutlinedButton(onClick = model::retry, enabled = !ui.changing && !ui.capturing,
+                modifier = Modifier.heightIn(min = 52.dp)) {
+                Text(if (ui.report.events.lastOrNull { it.code != "STAGE_REACHED" }?.code == Code.USB_NO_DEVICE.name) "Scan again" else "Retry")
+            }
+        }
+        TextButton(onClick = { showStudy = !showStudy }) { Text(if (showStudy) "Hide research metadata" else "Research metadata") }
+        if (showStudy) {
+            OutlinedTextField(anonymousSession, updateSession, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Anonymous research session") })
+            Text("Hand side")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Left", "Right").forEach { choice ->
+                    FilterChip(selected = hand == choice, onClick = { updateHand(if (hand == choice) null else choice) },
+                        label = { Text(choice) })
+                }
+            }
+            Text("Closed-fist pose")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = pose == true, onClick = { updatePose(if (pose == true) null else true) },
+                    label = { Text("Yes") })
+                FilterChip(selected = pose == false, onClick = { updatePose(if (pose == false) null else false) },
+                    label = { Text("No") })
+            }
+        }
+        if (BuildConfig.DEBUG && ui.mode != SourceMode.USB) {
+            TextButton(onClick = { showFaults = !showFaults }) { Text(if (showFaults) "Hide debug controls" else "Debug controls") }
+            if (showFaults) FaultPanel(ui.faults, model::setFaults)
+        }
+    }
+}
+
+@Composable
+private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, stale: Boolean, onDisplay: (Picture) -> Unit) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(palette.surface),
+            contentAlignment = Alignment.Center) {
+            if (picture == null) {
+                Text("Waiting for frame", style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
+            } else {
+                val bitmap = remember(picture) { picture.bitmap.oriented(picture.frame.format.orientationDegrees).asImageBitmap() }
+                val reportDisplay = remember(picture) {
+                    var counted = false
+                    val onDraw: () -> Unit = {
+                        if (!counted) {
+                            counted = true
+                            onDisplay(picture)
+                        }
+                    }
+                    onDraw
+                }
+                Image(bitmap, title, Modifier.fillMaxSize().drawWithContent {
+                    drawContent()
+                    reportDisplay()
+                }, contentScale = ContentScale.Fit)
+                if (stale) {
+                    Surface(Modifier.align(Alignment.BottomStart).padding(6.dp),
+                        color = palette.surfaceVariant, shape = RoundedCornerShape(6.dp)) {
+                        Text("Last frame", Modifier.padding(horizontal = 8.dp, vertical = 4.dp), color = palette.tertiary,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+        Text(picture?.frame?.format?.let { "${it.width} × ${it.height} · ${it.encoding}" } ?: "Format unknown",
+            color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun FaultPanel(faults: SimulationFaults, apply: (SimulationFaults) -> Unit) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        FaultSwitch("Freeze thermal feed", faults.freezeThermal) { apply(faults.copy(freezeThermal = it)) }
+        FaultSwitch("Freeze visible feed", faults.freezeVisible) { apply(faults.copy(freezeVisible = it)) }
+        FaultSwitch("Delay visible delivery", faults.delayVisible) { apply(faults.copy(delayVisible = it)) }
+        FaultSwitch("Exceed pair-time limit", faults.separateTiming) { apply(faults.copy(separateTiming = it)) }
+        FaultSwitch("Malformed visible frames", faults.malformedVisible) { apply(faults.copy(malformedVisible = it)) }
+        FaultSwitch("Disconnect during capture", faults.disconnectCapture) { apply(faults.copy(disconnectCapture = it)) }
+        FaultSwitch("Deny permission on retry", faults.denyPermission) { apply(faults.copy(denyPermission = it)) }
+        FaultSwitch("Fail the second write", faults.failSecondWrite) { apply(faults.copy(failSecondWrite = it)) }
+    }
+}
+
+@Composable
+private fun FaultSwitch(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        Switch(checked, onChange, Modifier.semantics { contentDescription = label })
+    }
+}
+
+@Composable
+private fun MediaList(entries: List<MediaEntry>, open: (MediaEntry) -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("Media", style = MaterialTheme.typography.headlineSmall) }
+        if (entries.isEmpty()) item { Text("Capture a pair to see it here.", color = palette.onSurfaceVariant) }
+        items(entries, key = { it.id }) { entry ->
+            Card(onClick = { open(entry) }, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("${entry.mode.label()} pair", fontWeight = FontWeight.Bold)
+                    Text(formatDate(entry.date), style = MaterialTheme.typography.bodyMedium)
+                    Text(entry.id, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaDetail(entry: MediaEntry, onBack: () -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        TextButton(onClick = onBack) { Text("Back to Media") }
+        Text("${entry.mode.label()} pair", style = MaterialTheme.typography.headlineSmall)
+        Text(formatDate(entry.date), color = palette.onSurfaceVariant)
+        Text(entry.id, style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StoredPane(Modifier.weight(1f), "Thermal", entry.thermal)
+            StoredPane(Modifier.weight(1f), "Visible RGB", entry.visible)
+        }
+    }
+}
+
+@Composable
+private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
+    var finished by remember(image) { mutableStateOf(false) }
+    var bitmap by remember(image) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(image) {
+        bitmap = withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(image.file.path, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+            BitmapFactory.decodeFile(image.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+                ?.oriented(image.format.orientationDegrees)
+        }
+        finished = true
+    }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(name, fontWeight = FontWeight.Bold)
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(palette.surface),
+            contentAlignment = Alignment.Center) {
+            bitmap?.let {
+                Image(it.asImageBitmap(), "$name original", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            } ?: Text(if (finished) "Original saved · Preview unavailable" else "Opening original",
+                Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+        }
+        Text("${image.format.width} × ${image.format.height} · ${image.format.encoding}",
+            style = MaterialTheme.typography.bodySmall)
+        Text(image.mode, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DiagnosticsScreen(report: DiagnosticReport, copy: () -> Unit, export: () -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Text("Diagnostics", style = MaterialTheme.typography.headlineSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = copy) { Text("Copy summary") }
+                Button(onClick = export) { Text("Export report") }
+            }
+        }
+        item { DiagnosticCard("Connection", report.identity) }
+        item { DiagnosticCard("Thermal", report.thermal.summary()) }
+        item { DiagnosticCard("Visible RGB", report.visible.summary()) }
+        item { DiagnosticCard("Pairing", "Method: ${report.method ?: "unknown"}\n${report.pair}") }
+        report.firstFailure?.let {
+            item { DiagnosticCard("First failure", "${it.stage} · ${it.code}\n${it.result}") }
+        }
+        item { Text("Event timeline", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+        if (report.events.isEmpty()) item { Text("No events recorded.", color = palette.onSurfaceVariant) }
+        items(report.events) { item ->
+            DiagnosticCard("${item.stage} · ${item.code}",
+                "${item.at}\n${item.source?.label() ?: "Source unknown"} · ${item.session ?: "Session unknown"}\n" +
+                    "${item.elapsedNanos.millis()} · ${item.result}")
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticCard(title: String, text: String) {
+    Surface(shape = RoundedCornerShape(12.dp), color = palette.surface) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(title, fontWeight = FontWeight.Bold)
+            Text(text, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private fun formatDate(date: String): String = runCatching {
+    DateTimeFormatter.ofPattern("dd MMM yyyy · HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.parse(date))
+}.getOrDefault(date)

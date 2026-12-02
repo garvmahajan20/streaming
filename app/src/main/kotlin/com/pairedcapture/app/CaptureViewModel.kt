@@ -1,0 +1,520 @@
+package com.pairedcapture.app
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.streaming.capture.api.*
+import java.io.File
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class Picture(val frame: PreviewFrame, val bitmap: Bitmap)
+internal data class CaptureUi(
+    val mode: SourceMode,
+    val stage: Stage,
+    val thermal: Picture?,
+    val visible: Picture?,
+    val thermalStale: Boolean,
+    val visibleStale: Boolean,
+    val thermalRenderedOnly: Boolean,
+    val enabled: Boolean,
+    val capturing: Boolean,
+    val changing: Boolean,
+    val notice: Notice?,
+    val details: String?,
+    val faults: SimulationFaults,
+    val entries: List<MediaEntry>,
+    val report: DiagnosticReport
+)
+
+internal class CaptureViewModel(application: Application) : AndroidViewModel(application) {
+    private val binding = SourceBinding()
+    private val store = CaptureStore(File(application.filesDir, "captures"))
+    private val diagnostics = Diagnostics()
+    private val feeds = mapOf(Feed.THERMAL to Monitor(), Feed.VISIBLE to Monitor())
+    private val window = PairWindow()
+    private var current: E8State = E8State(if (BuildConfig.DEBUG) SourceMode.SIMULATED else SourceMode.USB)
+    private lateinit var source: E8Source
+    private var sourceJobs: List<Job> = emptyList()
+    private var busy: Job? = null
+    private var changing = true
+    private var ready = false
+    private var visiblePage = true
+    private var images = emptyList<MediaEntry>()
+    private var activeNotice: DiagnosticEvent? = null
+    private var thermalRenderedOnly = false
+    private val lastFailureAt = mutableMapOf<Pair<Code, Feed?>, Long>()
+    private var lastPair: CapturePair? = null
+    private var connectedAt = now()
+    private var lastPairProblem: Code? = null
+    private var currentFaults = SimulationFaults()
+    private val mutableUi = MutableStateFlow(snapshot())
+    val ui = mutableUi.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            try {
+                images = withContext(Dispatchers.IO) { store.recoverAndList() }
+                ready = true
+                attach(current.mode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                unexpected(Stage.STORAGE, e)
+            } finally {
+                changing = false
+                publish()
+            }
+        }
+        viewModelScope.launch {
+            while (true) {
+                delay(150)
+                checkFeedHealth()
+                publish()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        sourceOrNull()?.let { active ->
+            kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+                kotlinx.coroutines.withTimeoutOrNull(3_000) { runCatching { active.disconnect() } }
+            }
+        }
+    }
+
+    fun setPreviewScreen(active: Boolean) {
+        visiblePage = active
+        if (active) feeds.values.forEach { it.lastDisplayAt = now() }
+    }
+
+    fun changeMode(mode: SourceMode) {
+        if (changing || mode == current.mode || !ready || (!BuildConfig.DEBUG && mode != SourceMode.USB)) return
+        changing = true
+        busy?.cancel()
+        publish()
+        viewModelScope.launch {
+            try {
+                busy?.join()
+                sourceJobs.forEach(Job::cancel)
+                if (::source.isInitialized) source.disconnect()
+                currentFaults = SimulationFaults()
+                diagnostics.reset()
+                lastFailureAt.clear()
+                lastPair = null
+                activeNotice = null
+                attach(mode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                unexpected(current.stage, e)
+            } finally {
+                changing = false
+                publish()
+            }
+        }
+    }
+
+    fun retry() {
+        if (changing || busy != null || !::source.isInitialized) return
+        changing = true
+        activeNotice = null
+        publish()
+        viewModelScope.launch {
+            try {
+                source.disconnect()
+                syncState(source.state.value)
+                source.connect()
+                syncState(source.state.value)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CaptureException) {
+                record(e.event)
+            } catch (e: Exception) {
+                unexpected(current.stage, e)
+            } finally {
+                changing = false
+                publish()
+            }
+        }
+    }
+
+    fun setFaults(faults: SimulationFaults) {
+        (sourceOrNull() as? SimulatedE8Source)?.let {
+            if (currentFaults.separateTiming != faults.separateTiming) window.clear()
+            currentFaults = faults
+            it.faults.value = faults
+        }
+        publish()
+    }
+
+    fun capture(study: StudyMetadata) {
+        if (!ready || changing || busy != null || !::source.isInitialized) return
+        syncState(source.state.value)
+        val session = current.session ?: return
+        val mode = current.mode
+        val assessment = assessment()
+        if (!canCapture(assessment)) {
+            assessment.problem?.let {
+                record(DiagnosticEvent(Stage.CAPTURE, it, session, null, assessment.detail()))
+            }
+            return
+        }
+        val failSecond = currentFaults.failSecondWrite
+        activeNotice = null
+        busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val candidate = if (mode == SourceMode.USB && !current.capabilities.pairedStill) {
+                    val thermal = checkNotNull(assessment.thermal)
+                    val visible = checkNotNull(assessment.visible)
+                    CapturePair(thermal.original("E8 thermal"), visible.original("E8 visible RGB"), session,
+                        java.time.Instant.now(), PairMethod.NEAREST_FRESH, assessment.offset,
+                        assessment.thermalAge, assessment.visibleAge)
+                } else source.capturePair()
+                val pair = validatePair(candidate, session)
+                lastPair = pair
+                val entry = store.save(pair, mode, study, failSecond) { requireSession(session) }
+                images = listOf(entry) + images
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CaptureException) {
+                record(e.event)
+            } catch (e: Exception) {
+                unexpected(Stage.CAPTURE, e)
+            } finally {
+                busy = null
+                publish()
+            }
+        }
+        busy?.start()
+        publish()
+    }
+
+    fun displayed(feed: Feed, session: String, sequence: Long) {
+        if (session != current.session) return
+        val monitor = feeds.getValue(feed)
+        if (sequence <= monitor.lastDisplayedSequence) return
+        monitor.displayed++
+        monitor.lastDisplayedSequence = sequence
+        monitor.lastDisplayAt = now()
+        monitor.renderReported = false
+    }
+
+    private suspend fun attach(mode: SourceMode) {
+        source = binding.create(getApplication(), mode)
+        val attached = source
+        syncState(attached.state.value, reset = true)
+        sourceJobs = buildList {
+            add(viewModelScope.launch { attached.state.collect { if (source === attached) syncState(attached.state.value) } })
+            if (attached is SourceDiagnostics) {
+                add(viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    attached.events.catch { if (source === attached) unexpected(current.stage, it) }
+                        .collect { event ->
+                            val session = attached.state.value.session
+                            if (source === attached && (event.session == null || session == null || event.session == session)) {
+                                syncState(attached.state.value)
+                                record(event)
+                            }
+                        }
+                })
+            }
+            add(collectFeed(attached, Feed.THERMAL))
+            add(collectFeed(attached, Feed.VISIBLE))
+        }
+        try {
+            attached.connect()
+            syncState(attached.state.value)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CaptureException) {
+            record(e.event)
+        } catch (e: Exception) {
+            unexpected(current.stage, e)
+        }
+    }
+
+    private fun collectFeed(attached: E8Source, feed: Feed): Job = viewModelScope.launch {
+        val flow = if (feed == Feed.THERMAL) attached.thermalPreview else attached.visiblePreview
+        flow.catch { if (source === attached) unexpected(Stage.STREAMING, it) }.collect { frame ->
+            if (source !== attached) return@collect
+            syncState(attached.state.value)
+            if (frame.session != current.session) return@collect
+            val monitor = feeds.getValue(feed)
+            monitor.received++
+            monitor.bytes = frame.pixels.size
+            monitor.actual = "${frame.format.encoding} ${frame.format.width} × ${frame.format.height}"
+            val seenAt = now()
+            if (monitor.firstDelay == null) monitor.firstDelay = seenAt - connectedAt
+            monitor.mostRecent.addLast(seenAt)
+            while (monitor.mostRecent.size > 120) monitor.mostRecent.removeFirst()
+            if (frame.feed != feed) {
+                monitor.lastFrameInvalid = true
+                val code = if (frame.feed == Feed.MSX) Code.MSX_MODE_ACTIVE else Code.FRAME_FORMAT_UNSUPPORTED
+                record(DiagnosticEvent(Stage.STREAMING, code, current.session, null, "Received ${frame.feed} on $feed output", feed))
+                return@collect
+            }
+            val bitmap = try {
+                withContext(Dispatchers.Default) { decode(frame) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (frame.session == attached.state.value.session) {
+                    monitor.decodeFailures++
+                    monitor.lastFrameInvalid = true
+                    val code = if (e is UnsupportedOperationException) Code.FRAME_FORMAT_UNSUPPORTED else Code.FRAME_DECODE_FAILED
+                    record(DiagnosticEvent(Stage.STREAMING, code, frame.session, null,
+                        "${monitor.actual} · ${frame.pixels.size} bytes · ${e.message}", feed))
+                }
+                return@collect
+            }
+            if (source === attached && current.session == frame.session && attached.state.value.session == frame.session) {
+                monitor.decoded++
+                monitor.lastFrameInvalid = false
+                if (activeNotice?.source == feed && activeNotice?.code in setOf(
+                        Code.STREAM_STALLED, Code.STREAM_FIRST_FRAME_TIMEOUT, Code.FRAME_DECODE_FAILED, Code.FRAME_FORMAT_UNSUPPORTED
+                    )
+                ) activeNotice = null
+                monitor.picture = Picture(frame, bitmap)
+                monitor.stallReported = false
+                window.add(frame)
+                publish()
+            }
+        }
+    }
+
+    private fun syncState(state: E8State, reset: Boolean = false) {
+        val previous = current
+        if (reset || state.session != current.session) {
+            feeds.values.forEach(Monitor::reset)
+            window.clear()
+            thermalRenderedOnly = false
+            lastPairProblem = null
+            connectedAt = now()
+            current = state
+            if (state.session != null && activeNotice?.code in listOf(Code.USB_DISCONNECTED, Code.SESSION_CHANGED)) {
+                activeNotice = null
+            }
+            if (!reset && previous.session != null && busy != null) {
+                record(DiagnosticEvent(Stage.CAPTURE, Code.SESSION_CHANGED, previous.session, null, "The active capture session ended."))
+                busy?.cancel()
+            }
+        } else {
+            current = state
+        }
+        if (reset || state != previous) {
+            if (reset || state.stage != previous.stage || state.session != previous.session) diagnostics.stage(state)
+            publish()
+        }
+    }
+
+    private fun requireSession(session: String) {
+        if (current.session != session || source.state.value.session != session || changing) {
+            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.SESSION_CHANGED, session, null, "Session ended before storage commit"))
+        }
+    }
+
+    private fun validatePair(pair: CapturePair, session: String): CapturePair {
+        requireSession(session)
+        val time = now()
+        val thermalAge = pair.thermal.timing.ageAt(time)
+        val visibleAge = pair.visible.timing.ageAt(time)
+        val offset = if (thermalAge != null && visibleAge != null) abs(thermalAge - visibleAge) else null
+        val code = when {
+            pair.session != session || pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE ||
+                pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
+                thermalAge == null || visibleAge == null ||
+                thermalAge > MAX_AGE_NANOS || visibleAge > MAX_AGE_NANOS -> Code.PAIR_UNAVAILABLE
+            pair.method == PairMethod.NEAREST_FRESH && offset != null && offset > MAX_OFFSET_NANOS ->
+                Code.PAIR_TOO_FAR_APART
+            else -> null
+        }
+        if (code != null) {
+            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, code, session, null, assessment().detail()))
+        }
+        return pair.copy(
+            differenceNanos = if (pair.method == PairMethod.NEAREST_FRESH) offset else pair.differenceNanos ?: offset,
+            thermalAgeNanos = thermalAge,
+            visibleAgeNanos = visibleAge
+        )
+    }
+
+    private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming)
+
+    private fun canCapture(assessment: PairAssessment): Boolean =
+        current.stage == Stage.STREAMING && current.session != null &&
+            (current.capabilities.pairedStill ||
+                (current.capabilities.thermalLive && current.capabilities.visibleLive &&
+                    feeds.values.none { it.lastFrameInvalid } && assessment.problem == null))
+
+    private fun checkFeedHealth() {
+        val session = current.session ?: return
+        val time = now()
+        for ((feed, monitor) in feeds) {
+            val age = monitor.picture?.frame?.timing?.ageAt(time)
+            val other = if (feed == Feed.THERMAL) Feed.VISIBLE else Feed.THERMAL
+            val otherAge = feeds.getValue(other).picture?.frame?.timing?.ageAt(time)
+            val live = if (feed == Feed.THERMAL) current.capabilities.thermalLive else current.capabilities.visibleLive
+            if (live && age == null && monitor.received == 0L && !monitor.timedOut && time - connectedAt >= 3_000_000_000L) {
+                monitor.timedOut = true
+                record(DiagnosticEvent(Stage.STREAMING, Code.STREAM_FIRST_FRAME_TIMEOUT, session, time - connectedAt,
+                    "Waited ${(time - connectedAt).millis()} · no bytes observed · last stage ${current.stage}", feed))
+            }
+            if (live && age != null && age > MAX_AGE_NANOS && !monitor.stallReported) {
+                monitor.stallReported = true
+                record(DiagnosticEvent(Stage.STREAMING, Code.STREAM_STALLED, session, null,
+                    "Last frame ${age.millis()} old · ${other.label()} " +
+                        (otherAge?.let { if (it <= MAX_AGE_NANOS) "updating (${it.millis()} old)" else "stale (${it.millis()} old)" }
+                            ?: "waiting for first frame"), feed))
+            }
+            val latest = monitor.picture
+            if (visiblePage && age != null && age <= MAX_AGE_NANOS && latest != null &&
+                latest.frame.sequence > monitor.lastDisplayedSequence && time - maxOf(monitor.lastDisplayAt, connectedAt) > 3_000_000_000L &&
+                !monitor.renderReported
+            ) {
+                monitor.renderReported = true
+                record(DiagnosticEvent(Stage.STREAMING, Code.PREVIEW_RENDER_FAILED, session, null,
+                    "Received ${monitor.received}, decoded ${monitor.decoded}, displayed ${monitor.displayed}", feed))
+            }
+        }
+        val assessment = assessment()
+        if (assessment.problem != lastPairProblem) {
+            lastPairProblem = assessment.problem
+            if (assessment.problem == Code.PAIR_TOO_FAR_APART ||
+                (assessment.problem == Code.PAIR_UNAVAILABLE && assessment.thermal != null && assessment.visible != null)
+            ) {
+                record(DiagnosticEvent(Stage.CAPTURE, checkNotNull(assessment.problem), session, null, assessment.detail()), show = false)
+            }
+        }
+    }
+
+    private fun record(event: DiagnosticEvent, show: Boolean = true) {
+        val time = now()
+        val key = event.code to event.source
+        val previous = lastFailureAt[key]
+        if (event.code !in setOf(Code.CAPTURE_WRITE_FAILED, Code.UNEXPECTED_FAILURE, Code.USB_DISCONNECTED,
+                Code.SESSION_CHANGED, Code.USB_PERMISSION_DENIED) && previous != null && time - previous < 1_000_000_000L) return
+        lastFailureAt[key] = time
+        diagnostics.record(event)
+        if (event.code == Code.THERMAL_RENDERED_ONLY) thermalRenderedOnly = true
+        if ((show && event.code !in informationalCodes) || event.code == Code.USB_PERMISSION_PENDING ||
+            event.code == Code.MSX_MODE_ACTIVE
+        ) activeNotice = event
+        publish()
+    }
+
+    private fun unexpected(stage: Stage, error: Throwable) {
+        record(DiagnosticEvent(stage, Code.UNEXPECTED_FAILURE, current.session, null,
+            "${error.javaClass.simpleName} · ${error.message ?: "unknown result"}"))
+    }
+
+    private fun snapshot(): CaptureUi {
+        val time = now()
+        val thermal = feeds.getValue(Feed.THERMAL)
+        val visible = feeds.getValue(Feed.VISIBLE)
+        val pair = assessment()
+        val pairDetails = pair.detail()
+        val report = diagnostics.report(current, thermal.status(time, requested(Feed.THERMAL)),
+            visible.status(time, requested(Feed.VISIBLE)), pairDetails,
+            lastPair?.method ?: if (pair.problem == null) PairMethod.NEAREST_FRESH else null)
+        val notice = activeNotice
+        val displayNotice = notice?.code?.notice(notice.source) ?: if (current.session != null &&
+            (pair.problem == Code.PAIR_TOO_FAR_APART || pair.thermal != null && pair.visible != null && pair.problem != null)
+        ) pair.problem?.notice(null) else null
+        val details = when {
+            notice?.code == Code.UNEXPECTED_FAILURE -> "${notice.stage} · Report ${report.id}"
+            notice?.code == Code.USB_DEVICE_UNRECOGNIZED -> report.identity
+            notice != null -> notice.result
+            displayNotice != null -> pairDetails
+            else -> null
+        }
+        return CaptureUi(current.mode, current.stage, thermal.picture, visible.picture,
+            thermal.stale(time), visible.stale(time), thermalRenderedOnly,
+            ready && !changing && busy == null && canCapture(pair),
+            busy != null, changing, displayNotice, details, currentFaults, images, report)
+    }
+
+    private fun requested(feed: Feed): String? {
+        if (current.mode == SourceMode.USB || current.session == null) return null
+        return if (feed == Feed.THERMAL) "PNG 160 × 120" else "PNG 240 × 160"
+    }
+    private fun publish() { mutableUi.value = snapshot() }
+    private fun sourceOrNull(): E8Source? = if (::source.isInitialized) source else null
+
+    private class Monitor {
+        var picture: Picture? = null
+        var actual: String? = null
+        var bytes: Int? = null
+        var received = 0L
+        var decoded = 0L
+        var displayed = 0L
+        var decodeFailures = 0L
+        var firstDelay: Long? = null
+        var lastDisplayedSequence = 0L
+        var lastDisplayAt = 0L
+        var stallReported = false
+        var timedOut = false
+        var renderReported = false
+        var lastFrameInvalid = false
+        val mostRecent = ArrayDeque<Long>()
+
+        fun reset() {
+            picture = null
+            actual = null
+            bytes = null
+            received = 0
+            decoded = 0
+            displayed = 0
+            decodeFailures = 0
+            firstDelay = null
+            lastDisplayedSequence = 0
+            lastDisplayAt = 0
+            stallReported = false
+            timedOut = false
+            renderReported = false
+            lastFrameInvalid = false
+            mostRecent.clear()
+        }
+
+        fun status(now: Long, requested: String?): FeedStatus {
+            val recent = mostRecent.count { now - it <= 2_000_000_000L }
+            return FeedStatus(requested, actual, bytes, received, decoded, displayed, decodeFailures, firstDelay,
+                if (received > 0) recent / 2.0 else null, picture?.frame?.timing?.ageAt(now))
+        }
+
+        fun stale(now: Long) = picture?.frame?.timing?.ageAt(now)?.let { it > MAX_AGE_NANOS } == true
+    }
+}
+
+private fun now(): Long = SystemClock.elapsedRealtimeNanos()
+
+private fun decode(frame: PreviewFrame): Bitmap {
+    val bytes = frame.pixels.copy()
+    if (frame.format.encoding.uppercase(java.util.Locale.ROOT) !in setOf("PNG", "JPEG", "JPG", "WEBP", "BMP")) {
+        throw UnsupportedOperationException("No decoder for ${frame.format.encoding}")
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    check(bounds.outWidth > 0 && bounds.outHeight > 0) { "Decoder rejected the payload" }
+    check(bounds.outWidth == frame.format.width && bounds.outHeight == frame.format.height) { "Decoded dimensions differ from frame metadata" }
+    var sampleSize = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sampleSize > 1600) sampleSize *= 2
+    return checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+        BitmapFactory.Options().apply { inSampleSize = sampleSize })) { "Decoder returned no bitmap" }
+}
+
+internal fun Bitmap.oriented(degrees: Int): Bitmap {
+    if (degrees % 360 == 0) return this
+    val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
+}
