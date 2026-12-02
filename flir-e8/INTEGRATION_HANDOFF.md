@@ -1,50 +1,26 @@
 # `:flir-e8` Integration Handoff
 
-## 1. Module Purpose and Ownership
-- **Owner:** Garv
-- **Purpose:** Provides the Android USB host transport, session/buffer safety, structured diagnostics, and replaceable protocol boundary for the FLIR E8 camera, implementing `:capture-api`'s `E8Source` contract.
-- **Scope:** Exclusively `flir-e8/`. Does not touch `:app`, `:capture-api`, root Gradle files, or simulator/UI code.
+## 1. Target Hardware & Physical Setup
+- **Camera:** FLIR E8 (including Wi-Fi), Part number `63908-0805`, Software version `3.12.0` (**Officially documented**).
+- **Physical Connection:** Camera USB Micro-B -> USB-A-to-USB-C OTG -> Android phone USB-C (Android operates as USB Host).
 
-## 2. Module Dependencies (`flir-e8/build.gradle.kts`)
-- **VERIFIED:** `project(":capture-api")`
-- **VERIFIED:** `org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1`
-- **VERIFIED:** `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1`
-- **VERIFIED (test):** `junit:junit:4.13.2`, `org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1`
+## 2. FLIR APP1 / FFF Container & Radiometric Extraction
+- **JPEG APP1 Segmentation (`FlirFffParser`):** Reassembles multi-segment `FLIR\0` APP1 chunks (`chunkIndex`, `chunkCount`), rejecting missing, duplicate, out-of-range, or inconsistent counts with a 16 MiB safety cap (**Implemented and unit-tested** with synthetic fixtures; **Documented but not E8-verified**).
+- **FFF Container & Directory:** Parses 64-byte `FFF\0` header, big-endian directory offset/count, and 32-byte record entries (`0x0001` RawData, `0x000E` EmbeddedImage, `0x0020` CameraInfo, `0x0021` MeasurementInfo, `0x0022` PaletteInfo, `0x0023` TextInfo, `0x002E` ParameterInfo) (**Implemented and unit-tested**).
+- **RawData Extraction:** Extracts width/height from RawData header, detects PNG vs raw 16-bit LE samples, validates payload length (`width * height * 2`), and preserves raw counts separately from rendered JPEG pixels (**Implemented and unit-tested**).
+- **Radiometric Temperature Conversion:** **Unsupported / Not established** — Planck/calibration constants are not invented; raw 16-bit counts are never presented as degrees Celsius.
 
-## 3. Public Implementation Entry Points
-- `com.streaming.flir.e8.E8SourceImpl` (implements `E8Source`)
-- `com.streaming.flir.e8.usb.AndroidUsbTransport` (implements `UsbTransport`)
-- `com.streaming.flir.e8.protocol.UnimplementedE8ProtocolAdapter` (default `E8ProtocolAdapter` until hardware protocol is verified)
-- `com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink` (implements `E8DiagnosticSink`)
+## 3. EXIF Metadata, Classification & Pairing
+- **EXIF (`FlirImageImporter`):** Endian-aware (`II`/`MM`) TIFF parser extracting `Make`, `Model`, `Orientation`, `DateTimeOriginal`, `SubSecTimeOriginal`, and `OffsetTimeOriginal`. Naive timestamps without timezone offsets are never silently treated as UTC (**Implemented and unit-tested**).
+- **Classification (`FlirImageKind`):** Requires a validated FFF container + `RawData` record for `RADIOMETRIC_THERMAL`; requires FLIR provenance for `VISIBLE_JPEG`; returns `UNKNOWN` when uncertain (**Implemented and unit-tested**).
+- **Pairing (`FlirPairImporter`):** Distinguishes `DEVICE_ASSOCIATED` vs `INDEPENDENT_TIMESTAMP_MATCHED`, derives timestamps from validated EXIF metadata when available, and rejects MSX composites or missing/skewed timestamps (**Implemented and unit-tested**).
 
-## 4. Assumed `:capture-api` Contract (**ASSUMED — UNVERIFIED**)
-Because `:capture-api` is not yet present in `streaming`, `E8SourceImpl` assumes:
-- `com.streaming.capture.api.E8Source`:
-  - `val state: StateFlow<E8State>`
-  - `val thermalPreview: Flow<PreviewFrame>`
-  - `val visiblePreview: Flow<PreviewFrame>`
-  - `suspend fun connect()`
-  - `suspend fun capturePair(): CapturePair`
-  - `suspend fun disconnect()`
-- `com.streaming.capture.api.E8State`: `Disconnected`, `Connecting`, `Streaming`, `Error(message: String)`
-- `com.streaming.capture.api.PreviewFrame`: `(source: String, width: Int, height: Int, encoding: String, orientationDegrees: Int, timestampMonotonicNanos: Long, sessionId: String, bytes: ByteArray)`
-- `com.streaming.capture.api.CapturePair`: `(thermal: PreviewFrame, visible: PreviewFrame, capturedAtMonotonicNanos: Long)`
+## 4. References & Licences
+- ExifTool `FLIR.pm` (Artistic-2.0 / GPL) — FFF container, APP1 segmentation, record IDs.
+- GDAL JPEG/FLIR driver (MIT/X) — `FLIR_RAW_THERMAL_IMAGE` and 16-bit/PNG raw thermal handling.
+- `Kofen/FlirImageExtractor` & `ITVRoC/FlirImageExtractor` & `v0l/thermview` & `gtatters/Thermimage` — studied for format assumptions; not ported blindly to `63908-0805`.
 
-## 5. Required Gradle Inclusion & Android Manifest Configuration
-- **Root `settings.gradle.kts` (Utsav):** Add `include(":flir-e8")`.
-- **Android Manifest (`flir-e8/src/main/AndroidManifest.xml`) — VERIFIED:** Declares `<uses-feature android:name="android.hardware.usb.host" android:required="true" />`.
-
-## 6. How Utsav Should Wire the Real Implementation
-```kotlin
-val usbTransport = AndroidUsbTransport(context)
-val protocolAdapter = UnimplementedE8ProtocolAdapter() // Replace once E8 protocol is verified
-val e8Source: E8Source = E8SourceImpl(
-    usbTransport = usbTransport,
-    protocolAdapter = protocolAdapter
-)
-```
-
-## 7. Implementation Status
-- **VERIFIED (static):** Replaceable `UsbTransport` & `AndroidUsbTransport` (enumeration, async `PendingIntent` permission, open, claim/release, attach/detach), `E8SessionManager` (monotonic clock, session tokens, buffer invalidation), `E8Diagnostics` (all 19 codes), `E8SourceImpl` (lifecycle, cancellation, stall/timeout detection, resource cleanup), and 21 unit tests in `E8SourceTest.kt`.
-- **PLACEHOLDER:** `UnimplementedE8ProtocolAdapter` honestly reports `STREAM_MODE_UNAVAILABLE` / `PAIR_UNAVAILABLE` without inventing a proprietary FLIR protocol or falling back to simulation.
-- **PENDING (Hardware):** Physical FLIR E8 + Android phone verification of VID/PID, USB endpoints, supported live/still modes, native dimensions/encodings, and real-device reconnects.
+## 5. Build & Verification Status
+- **Local Gradle:** **BLOCKED** (`ANDROID_HOME` / `local.properties` not configured on this machine).
+- **Cloud CI:** GitHub Actions (`.github/workflows/android-build.yml`) on PR #3 (`branchg` -> `main`).
+- **Physical Hardware:** **Pending physical hardware verification** on FLIR E8 `63908-0805`.
