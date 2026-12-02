@@ -1,50 +1,29 @@
 # `:flir-e8` Integration Handoff
 
-## 1. Module Purpose and Ownership
-- **Owner:** Garv
-- **Purpose:** Provides the Android USB host transport, session/buffer safety, structured diagnostics, and replaceable protocol boundary for the FLIR E8 camera, implementing `:capture-api`'s `E8Source` contract.
-- **Scope:** Exclusively `flir-e8/`. Does not touch `:app`, `:capture-api`, root Gradle files, or simulator/UI code.
+## 1. Target Hardware & Physical Setup
+- **Camera:** FLIR E8 2.0L (Part number: `63908-0805`, Software version: `3.12.0`)
+- **Physical Connection:** Camera USB Micro-B data port -> USB-A-to-USB-C OTG adapter -> Android phone USB-C port (Android operates as USB Host).
 
-## 2. Module Dependencies (`flir-e8/build.gradle.kts`)
-- **VERIFIED:** `project(":capture-api")`
-- **VERIFIED:** `org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1`
-- **VERIFIED:** `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1`
-- **VERIFIED (test):** `junit:junit:4.13.2`, `org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1`
+## 2. Technical Investigation Findings (FLIR Documentation)
+- **UVC Streaming:** **Unsupported** — Classic FLIR Ex-series (`63908-0805`) does not expose a standard USB Video Class (UVC) webcam stream to Android.
+- **Wi-Fi Video Streaming:** **Unsupported** — FLIR Ex-series does not stream live video over Wi-Fi.
+- **FLIR Mobile SDK (Android):** **Unsupported for E8** — Targets FLIR ONE and embedded Thermal by FLIR modules; Desktop Atlas SDK targets Windows/.NET.
+- **Primary USB Mode:** **Documented (Pending physical verification)** — Exposes USB Mass Storage for saved 14-bit radiometric JPEGs; live tethering on PC uses legacy proprietary FLIR Tools USB interfaces.
+- **Acquisition Architecture Selected:** Replaceable `UsbTransport` + `E8ProtocolAdapter` boundary with full USB descriptor discovery (`UsbDiscoveryReport`) and honest `UnimplementedE8ProtocolAdapter` until physical E8 descriptors are observed on Android.
 
-## 3. Public Implementation Entry Points
-- `com.streaming.flir.e8.E8SourceImpl` (implements `E8Source`)
-- `com.streaming.flir.e8.usb.AndroidUsbTransport` (implements `UsbTransport`)
-- `com.streaming.flir.e8.protocol.UnimplementedE8ProtocolAdapter` (default `E8ProtocolAdapter` until hardware protocol is verified)
-- `com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink` (implements `E8DiagnosticSink`)
+## 3. Module Purpose, Dependencies & Entry Points
+- **Owner:** Garv (`flir-e8/` only).
+- **Dependencies:** `project(":capture-api")`, `kotlinx-coroutines-core:1.8.1`, `kotlinx-coroutines-android:1.8.1`, `junit:4.13.2`, `kotlinx-coroutines-test:1.8.1`.
+- **Entry Points:** `E8SourceImpl`, `AndroidUsbTransport`, `UnimplementedE8ProtocolAdapter`, `InMemoryDiagnosticSink`, `UsbDiscoveryReport`.
+- **Manifest:** `flir-e8/src/main/AndroidManifest.xml` declares `android.hardware.usb.host`.
 
-## 4. Assumed `:capture-api` Contract (**ASSUMED — UNVERIFIED**)
-Because `:capture-api` is not yet present in `streaming`, `E8SourceImpl` assumes:
-- `com.streaming.capture.api.E8Source`:
-  - `val state: StateFlow<E8State>`
-  - `val thermalPreview: Flow<PreviewFrame>`
-  - `val visiblePreview: Flow<PreviewFrame>`
-  - `suspend fun connect()`
-  - `suspend fun capturePair(): CapturePair`
-  - `suspend fun disconnect()`
-- `com.streaming.capture.api.E8State`: `Disconnected`, `Connecting`, `Streaming`, `Error(message: String)`
-- `com.streaming.capture.api.PreviewFrame`: `(source: String, width: Int, height: Int, encoding: String, orientationDegrees: Int, timestampMonotonicNanos: Long, sessionId: String, bytes: ByteArray)`
-- `com.streaming.capture.api.CapturePair`: `(thermal: PreviewFrame, visible: PreviewFrame, capturedAtMonotonicNanos: Long)`
+## 4. Capability & Verification Status
+- **USB Host / Enumeration / Async Permission / Open / Claim / Detach:** Implemented and unit-tested (`FakeUsbTransport`), **Pending physical hardware verification**.
+- **USB Descriptor Discovery (`UsbDiscoveryReport`):** Implemented and unit-tested (`UsbDiscoveryReportTest`), **Pending physical hardware verification**.
+- **Session Isolation / Buffer Ownership / Stall & Timeout Diagnostics:** Implemented and unit-tested (`E8SourceTest`, 21 scenarios), **Pending physical hardware verification**.
+- **FLIR E8 Live / Paired Still Protocol:** **Pending investigation** on physical hardware (honest placeholder `UnimplementedE8ProtocolAdapter`).
 
-## 5. Required Gradle Inclusion & Android Manifest Configuration
-- **Root `settings.gradle.kts` (Utsav):** Add `include(":flir-e8")`.
-- **Android Manifest (`flir-e8/src/main/AndroidManifest.xml`) — VERIFIED:** Declares `<uses-feature android:name="android.hardware.usb.host" android:required="true" />`.
-
-## 6. How Utsav Should Wire the Real Implementation
-```kotlin
-val usbTransport = AndroidUsbTransport(context)
-val protocolAdapter = UnimplementedE8ProtocolAdapter() // Replace once E8 protocol is verified
-val e8Source: E8Source = E8SourceImpl(
-    usbTransport = usbTransport,
-    protocolAdapter = protocolAdapter
-)
-```
-
-## 7. Implementation Status
-- **VERIFIED (static):** Replaceable `UsbTransport` & `AndroidUsbTransport` (enumeration, async `PendingIntent` permission, open, claim/release, attach/detach), `E8SessionManager` (monotonic clock, session tokens, buffer invalidation), `E8Diagnostics` (all 19 codes), `E8SourceImpl` (lifecycle, cancellation, stall/timeout detection, resource cleanup), and 21 unit tests in `E8SourceTest.kt`.
-- **PLACEHOLDER:** `UnimplementedE8ProtocolAdapter` honestly reports `STREAM_MODE_UNAVAILABLE` / `PAIR_UNAVAILABLE` without inventing a proprietary FLIR protocol or falling back to simulation.
-- **PENDING (Hardware):** Physical FLIR E8 + Android phone verification of VID/PID, USB endpoints, supported live/still modes, native dimensions/encodings, and real-device reconnects.
+## 5. Hardware Verification Instructions
+1. Build debug APK via GitHub Actions (`.github/workflows/android-build.yml`) or local Android SDK (`./gradlew :app:assembleDebug`).
+2. Connect FLIR E8 2.0L (`63908-0805`) via USB Micro-B -> USB-A-to-USB-C OTG to the Android phone.
+3. Grant USB host permission when prompted and export the diagnostic report from the app to record observed VID/PID, interface classes, and endpoints.
