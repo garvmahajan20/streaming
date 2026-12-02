@@ -55,7 +55,7 @@ internal class PairWindow {
         queue.addLast(frame)
     }
 
-    fun assess(session: String?, now: Long, latestOnly: Boolean = false): PairAssessment {
+    fun assess(session: String?, now: Long, latestOnly: Boolean = false, preferRecent: Boolean = false): PairAssessment {
         val left = thermal.filter { it.session == session }
         val right = visible.filter { it.session == session }
         val latestLeft = left.lastOrNull()
@@ -73,6 +73,11 @@ internal class PairWindow {
         val candidates = if (latestOnly) listOf(assessment(latestLeft, latestRight, null))
         else left.filter(::fresh).flatMap { a ->
             right.filter(::fresh).map { b -> assessment(a, b, null) }
+        }
+        if (preferRecent) {
+            val recent = candidates.filter { (it.offset ?: Long.MAX_VALUE) <= MAX_OFFSET_NANOS }
+                .minWithOrNull(compareBy<PairAssessment> { maxOf(it.thermalAge!!, it.visibleAge!!) }.thenBy { it.offset })
+            if (recent != null) return recent
         }
         val best = candidates.minWithOrNull(
             compareBy<PairAssessment> { it.offset ?: Long.MAX_VALUE }

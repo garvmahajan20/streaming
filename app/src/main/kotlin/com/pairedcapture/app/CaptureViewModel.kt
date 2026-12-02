@@ -140,7 +140,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CaptureException) {
-                record(e.event)
+                record(e.event.withTrace(e))
             } catch (e: Exception) {
                 unexpected(current.stage, e)
             } finally {
@@ -189,7 +189,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CaptureException) {
-                record(e.event)
+                record(e.event.withTrace(e))
             } catch (e: Exception) {
                 unexpected(Stage.CAPTURE, e)
             } finally {
@@ -238,7 +238,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         } catch (e: CancellationException) {
             throw e
         } catch (e: CaptureException) {
-            record(e.event)
+            record(e.event.withTrace(e))
         } catch (e: Exception) {
             unexpected(current.stage, e)
         }
@@ -349,7 +349,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         )
     }
 
-    private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming)
+    private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming, preferRecent = true)
 
     private fun canCapture(assessment: PairAssessment): Boolean =
         current.stage == Stage.STREAMING && current.session != null &&
@@ -518,3 +518,8 @@ internal fun Bitmap.oriented(degrees: Int): Bitmap {
     val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
     return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
 }
+
+internal fun DiagnosticEvent.withTrace(error: Throwable): DiagnosticEvent =
+    copy(exceptionFrames = generateSequence(error) { it.cause }.take(6).flatMap { cause ->
+        sequenceOf(cause.javaClass.name) + cause.stackTrace.take(12).asSequence().map { it.toString() }
+    }.toList())

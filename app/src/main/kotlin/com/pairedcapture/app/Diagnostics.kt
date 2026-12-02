@@ -15,8 +15,12 @@ internal data class ReportEvent(
     val session: String?,
     val elapsedNanos: Long,
     val result: String,
-    val source: Feed? = null
-)
+    val source: Feed? = null,
+    val reportedAt: String? = null,
+    val exceptionFrames: List<String> = emptyList()
+) {
+    fun detail() = (listOfNotNull(result, reportedAt) + exceptionFrames).joinToString("\n")
+}
 internal data class FeedStatus(
     val requested: String? = null,
     val actual: String? = null,
@@ -57,7 +61,7 @@ internal data class DiagnosticReport(
         "Capabilities: ${state.capabilities.observedModes.joinToString().ifBlank { "unknown" }}"
     fun summary(): String = "$identity\n\nTHERMAL\n${thermal.summary()}\n\nVISIBLE\n" +
         "${visible.summary()}\n\nPairing method: ${method ?: "unknown"}\n$pair\n" +
-        "First failure: ${firstFailure?.let { "${it.stage} · ${it.code} · ${it.result}" } ?: "none"}"
+        "First failure: ${firstFailure?.let { "${it.stage} · ${it.code} · ${it.detail()}" } ?: "none"}"
 
     fun json(): String = JSONObject().apply {
         put("reportId", id)
@@ -105,6 +109,8 @@ internal data class DiagnosticReport(
         put("session", session ?: "unknown")
         put("elapsedNanos", elapsedNanos)
         put("result", result)
+        put("reportedAt", reportedAt ?: JSONObject.NULL)
+        put("exceptionFrames", JSONArray(exceptionFrames))
     }
 }
 
@@ -128,7 +134,7 @@ internal class Diagnostics {
 
     fun record(event: DiagnosticEvent) {
         val record = ReportEvent(Instant.now(), event.stage, event.code.name, event.session,
-            event.elapsedNanos ?: elapsed(), event.result, event.source)
+            event.elapsedNanos ?: elapsed(), event.result, event.source, event.reportedAt, event.exceptionFrames)
         if (firstFailure == null && event.code !in informationalCodes) firstFailure = record
         append(record)
     }
