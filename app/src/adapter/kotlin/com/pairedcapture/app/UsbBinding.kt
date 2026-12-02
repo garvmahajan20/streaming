@@ -11,8 +11,8 @@ import com.streaming.flir.e8.diagnostics.E8DiagnosticSink
 import com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink
 import com.streaming.flir.e8.protocol.E8Capabilities
 import com.streaming.flir.e8.protocol.E8ProtocolAdapter
+import com.streaming.flir.e8.protocol.FlirUsbProtocolRouter
 import com.streaming.flir.e8.protocol.ProtocolNegotiationResult
-import com.streaming.flir.e8.protocol.UnimplementedE8ProtocolAdapter
 import com.streaming.flir.e8.session.MonotonicClock
 import com.streaming.flir.e8.diagnostics.UsbDiscoveryReport
 import com.streaming.flir.e8.usb.UsbTransport
@@ -31,13 +31,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 internal fun createUsbSource(context: Context): E8Source {
-    val vendor = BuildConfig.FLIR_E8_VENDOR_ID
-    val product = BuildConfig.FLIR_E8_PRODUCT_ID
-    val protocol = UnimplementedE8ProtocolAdapter(vendor.takeIf { it >= 0 }, product.takeIf { it >= 0 })
-    return UsbSource(context, object : E8ProtocolAdapter by protocol {
-        override fun matchesDevice(device: UsbDeviceInfo): Boolean =
-            vendor >= 0 && product >= 0 && protocol.matchesDevice(device)
-    })
+    val vendor = BuildConfig.FLIR_E8_VENDOR_ID.takeIf { it >= 0 }
+    val product = BuildConfig.FLIR_E8_PRODUCT_ID.takeIf { it >= 0 }
+    val protocol = FlirUsbProtocolRouter(vendor, product)
+    return UsbSource(context, protocol)
 }
 
 /** Relays the adapter's observed state and diagnostics to the app's full capture model. */
@@ -97,18 +94,25 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
         },
         clock = MonotonicClock { SystemClock.elapsedRealtimeNanos() }
     )
+    private val phoneRgb = PhoneCameraRgbSource(context)
     override val thermalPreview = adapter.thermalPreview.filter(::currentFrame)
-    override val visiblePreview = adapter.visiblePreview.filter(::currentFrame)
+    override val visiblePreview = phoneRgb.frames.filter(::currentFrame)
 
     override suspend fun connect() {
         permissionRequestFailed = false
         status.value = disconnected.copy(stage = Stage.ENUMERATION)
+        val sessionId = status.value.session ?: "usb-${System.nanoTime()}"
+        phoneRgb.start(sessionId)
         withContext(Dispatchers.IO) { adapter.connect() }
-        if (adapter.state.value is E8State.Error) retire()
+        if (adapter.state.value is E8State.Error) {
+            phoneRgb.stop()
+            retire()
+        }
     }
 
     override suspend fun disconnect() {
         retire()
+        phoneRgb.stop()
         withContext(Dispatchers.IO) { adapter.disconnect() }
         status.value = disconnected
     }
