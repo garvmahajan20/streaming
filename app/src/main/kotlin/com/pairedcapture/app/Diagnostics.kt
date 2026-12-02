@@ -31,12 +31,14 @@ internal data class FeedStatus(
     val decodeFailures: Long = 0,
     val firstDelay: Long? = null,
     val recentRate: Double? = null,
-    val lastAge: Long? = null
+    val lastAge: Long? = null,
+    val arrivalJitterMs: Double? = null
 ) {
     fun summary(): String = "Requested: ${requested ?: "unknown"} · Actual: ${actual ?: "unknown"}\n" +
         "Bytes: ${bytes ?: "unknown"} · Received: $received · Decoded: $decoded · Displayed: $displayed\n" +
         "First frame: ${firstDelay?.millis() ?: "unknown"} · Recent rate: " +
         "${recentRate?.let { String.format(java.util.Locale.ROOT, "%.1f fps", it) } ?: "unknown"}\n" +
+        "Phone arrival jitter (SD): ${arrivalJitterMs?.let { String.format(java.util.Locale.ROOT, "%.2f ms", it) } ?: "unknown"}\n" +
         "Last frame age: ${lastAge?.millis() ?: "unknown"} · Decode failures: $decodeFailures"
 }
 internal data class DiagnosticReport(
@@ -56,6 +58,7 @@ internal data class DiagnosticReport(
         "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
         "Mode: ${state.mode.label()} · Stage: ${state.stage} · Session: ${state.session ?: "unknown"}\n" +
         "USB vendor: ${usb.vendorId.hex()} · Product: ${usb.productId.hex()}\n" +
+        "USB inventory: ${usb.inventory?.joinToString("\n")?.ifEmpty { "empty" } ?: "unknown"}\n" +
         "Interfaces: ${usb.interfaces.joinToString().ifBlank { "unknown" }}\n" +
         "Permission: ${usb.permission ?: "unknown"} · Adapter: ${usb.adapter ?: "unknown"}\n" +
         "Capabilities: ${state.capabilities.observedModes.joinToString().ifBlank { "unknown" }}"
@@ -73,6 +76,7 @@ internal data class DiagnosticReport(
         put("session", state.session ?: "unknown")
         put("stage", state.stage.name)
         put("usb", JSONObject().apply {
+            put("inventory", usb.inventory?.let(::JSONArray) ?: JSONObject.NULL)
             put("vendor", usb.vendorId.hex())
             put("product", usb.productId.hex())
             put("interfaces", usb.interfaces.ifEmpty { listOf("unknown") }.let(::JSONArray))
@@ -97,6 +101,7 @@ internal data class DiagnosticReport(
         put("displayed", displayed)
         put("decodeFailures", decodeFailures)
         put("firstFrameDelayNanos", firstDelay ?: JSONObject.NULL)
+        put("recentPhoneArrivalIntervalStdDevMs", arrivalJitterMs ?: JSONObject.NULL)
         put("recentFps", recentRate ?: JSONObject.NULL)
         put("lastFrameAgeNanos", lastAge ?: JSONObject.NULL)
     }
@@ -161,6 +166,7 @@ internal fun Code.notice(feed: Feed?): Notice {
         Code.USB_NO_DEVICE -> Notice("Android sees no USB device.", "Check camera power, the data cable and the OTG adapter. Scan again.")
         Code.USB_DEVICE_UNRECOGNIZED -> Notice("USB device detected; no adapter matched.", "Export the USB inventory from Diagnostics.")
         Code.USB_PERMISSION_PENDING -> Notice("Waiting for USB permission", "Respond to the Android permission prompt.")
+        Code.USB_PERMISSION_REQUEST_FAILED -> Notice("Android could not complete the USB permission request.", "Retry and check the underlying result in Diagnostics.")
         Code.USB_PERMISSION_DENIED -> Notice("USB access denied; tap Retry.")
         Code.USB_OPEN_FAILED -> Notice("Permission granted; opening device failed.", "Close FLIR Tools or any other viewer and retry.")
         Code.USB_CLAIM_FAILED -> Notice("Device opened; interface claim failed.", "Close FLIR Tools or any other viewer and retry.")

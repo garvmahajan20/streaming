@@ -426,6 +426,7 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
             } ?: Text(if (finished) "Original saved · Preview unavailable" else "Opening original",
                 Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         }
+        ImageActions(image, name)
         Text("${image.format.width} × ${image.format.height} · ${image.format.encoding}",
             style = MaterialTheme.typography.bodySmall)
         Text(image.mode, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
