@@ -274,7 +274,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                     monitor.lastFrameInvalid = true
                     val code = if (e is UnsupportedOperationException) Code.FRAME_FORMAT_UNSUPPORTED else Code.FRAME_DECODE_FAILED
                     record(DiagnosticEvent(Stage.STREAMING, code, frame.session, null,
-                        "${monitor.actual} · ${frame.pixels.size} bytes · ${e.message}", feed))
+                        "${monitor.actual} · ${frame.pixels.size} bytes · ${e.message}", feed).withTrace(e))
                 }
                 return@collect
             }
@@ -415,7 +415,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
 
     private fun unexpected(stage: Stage, error: Throwable) {
         record(DiagnosticEvent(stage, Code.UNEXPECTED_FAILURE, current.session, null,
-            "${error.javaClass.simpleName} · ${error.message ?: "unknown result"}"))
+            "${error.javaClass.simpleName} · ${error.message ?: "unknown result"}").withTrace(error))
     }
 
     private fun snapshot(): CaptureUi {
@@ -487,9 +487,14 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         }
 
         fun status(now: Long, requested: String?): FeedStatus {
-            val recent = mostRecent.count { now - it <= 2_000_000_000L }
+            val arrivals = mostRecent.filter { now - it <= 2_000_000_000L }
+            val intervals = arrivals.zipWithNext { a, b -> (b - a).toDouble() }
+            val mean = intervals.takeIf { it.isNotEmpty() }?.average()
+            val jitter = if (mean != null && intervals.size >= 2)
+                kotlin.math.sqrt(intervals.sumOf { (it - mean) * (it - mean) } / intervals.size) else null
             return FeedStatus(requested, actual, bytes, received, decoded, displayed, decodeFailures, firstDelay,
-                if (received > 0) recent / 2.0 else null, picture?.frame?.timing?.ageAt(now))
+                mean?.takeIf { it > 0 }?.let { 1e9 / it }, picture?.frame?.timing?.ageAt(now),
+                jitter?.div(1e6))
         }
 
         fun stale(now: Long) = picture?.frame?.timing?.ageAt(now)?.let { it > MAX_AGE_NANOS } == true

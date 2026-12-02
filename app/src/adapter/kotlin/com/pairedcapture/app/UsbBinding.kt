@@ -14,6 +14,9 @@ import com.streaming.flir.e8.protocol.E8ProtocolAdapter
 import com.streaming.flir.e8.protocol.ProtocolNegotiationResult
 import com.streaming.flir.e8.protocol.UnimplementedE8ProtocolAdapter
 import com.streaming.flir.e8.session.MonotonicClock
+import com.streaming.flir.e8.diagnostics.UsbDiscoveryReport
+import com.streaming.flir.e8.usb.UsbTransport
+import com.streaming.flir.e8.usb.UsbPermissionResult
 import com.streaming.flir.e8.usb.AndroidUsbTransport
 import com.streaming.flir.e8.usb.UsbConnection
 import com.streaming.flir.e8.usb.UsbDeviceInfo
@@ -47,8 +50,30 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
     private val retired = LinkedHashSet<String>()
     @Volatile private var captureFailure: DiagnosticEvent? = null
 
+    @Volatile private var permissionRequestFailed = false
+    private val transport = AndroidUsbTransport(context)
     private val adapter = E8SourceImpl(
-        usbTransport = AndroidUsbTransport(context),
+        usbTransport = object : UsbTransport by transport {
+            override fun enumerateDevices(): List<UsbDeviceInfo> {
+                val devices = transport.enumerateDevices()
+                val inventory = devices.map(UsbDiscoveryReport::describeDevice)
+                status.update { it.copy(usb = it.usb.copy(inventory = inventory)) }
+                return devices
+            }
+
+            override fun openDevice(device: UsbDeviceInfo): UsbConnection? {
+                status.update { it.copy(stage = Stage.OPEN, usb = it.usb.copy(
+                    vendorId = device.vendorId, productId = device.productId, permission = "Granted"
+                )) }
+                return transport.openDevice(device)
+            }
+
+            override suspend fun requestPermission(device: UsbDeviceInfo): UsbPermissionResult {
+                val result = transport.requestPermission(device)
+                permissionRequestFailed = result is UsbPermissionResult.Error
+                return result
+            }
+        },
         protocolAdapter = object : E8ProtocolAdapter by protocol {
             override suspend fun negotiateCapabilities(
                 connection: UsbConnection,
@@ -76,7 +101,8 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
     override val visiblePreview = adapter.visiblePreview.filter(::currentFrame)
 
     override suspend fun connect() {
-        status.update { it.copy(stage = Stage.ENUMERATION) }
+        permissionRequestFailed = false
+        status.value = disconnected.copy(stage = Stage.ENUMERATION)
         withContext(Dispatchers.IO) { adapter.connect() }
         if (adapter.state.value is E8State.Error) retire()
     }
@@ -125,14 +151,16 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
             DiagnosticStage.PAIR_CAPTURE -> Stage.CAPTURE
             DiagnosticStage.DISCONNECT, DiagnosticStage.SESSION -> Stage.DISCONNECTED
         }
-        val code = Code.valueOf(event.code.name)
+        val code = if (event.code.name == "USB_PERMISSION_DENIED" && permissionRequestFailed)
+            Code.USB_PERMISSION_REQUEST_FAILED else Code.valueOf(event.code.name)
         val source = when (event.source) {
             DiagnosticSource.THERMAL_STREAM -> Feed.THERMAL
             DiagnosticSource.VISIBLE_STREAM -> Feed.VISIBLE
             else -> null
         }
         val cause = event.cause?.let { " · ${it.javaClass.simpleName} · ${it.message ?: "unknown result"}" }.orEmpty()
-        val translated = DiagnosticEvent(stage, code, event.sessionId, event.elapsedMs * 1_000_000L, event.message + cause, source)
+        val diagnostic = DiagnosticEvent(stage, code, event.sessionId, event.elapsedMs * 1_000_000L, event.message + cause, source)
+        val translated = event.cause?.let { diagnostic.withTrace(it) } ?: diagnostic
         synchronized(retired) {
             if (event.sessionId in retired && code != Code.USB_DISCONNECTED && code != Code.SESSION_CHANGED) return
             status.update { current ->
@@ -143,14 +171,16 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
                 val permission = when (code) {
                     Code.USB_PERMISSION_PENDING -> "Pending"
                     Code.USB_PERMISSION_DENIED -> "Denied"
+                    Code.USB_PERMISSION_REQUEST_FAILED -> "Unknown (request failed)"
                     Code.USB_OPEN_FAILED, Code.USB_CLAIM_FAILED, Code.STREAM_MODE_UNAVAILABLE -> "Granted"
                     else -> current.usb.permission
                 }
                 current.copy(
                     stage = if (stage == Stage.CAPTURE) current.stage else stage,
                     session = current.session ?: event.sessionId?.takeUnless { it in retired },
-                    usb = UsbInfo(usb?.vendorId ?: current.usb.vendorId,
-                        usb?.productId ?: current.usb.productId, interfaces, permission, "FLIR E8 USB")
+                    usb = current.usb.copy(vendorId = usb?.vendorId ?: current.usb.vendorId,
+                        productId = usb?.productId ?: current.usb.productId, interfaces = interfaces,
+                        permission = permission)
                 )
             }
             if (stage == Stage.CAPTURE) captureFailure = translated
