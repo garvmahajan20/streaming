@@ -56,7 +56,7 @@ class FakeUsbConnection(
     }
 }
 
-class FakeUsbTransport : UsbTransport {
+open class FakeUsbTransport : UsbTransport {
     var hostSupported: Boolean = true
     var devices: List<UsbDeviceInfo> = emptyList()
     var permissionGrantedByDefault: Boolean = true
@@ -75,7 +75,7 @@ class FakeUsbTransport : UsbTransport {
 
     override fun hasPermission(device: UsbDeviceInfo): Boolean = permissionGrantedByDefault
 
-    override suspend fun requestPermission(device: UsbDeviceInfo): UsbPermissionResult =
+    open override suspend fun requestPermission(device: UsbDeviceInfo): UsbPermissionResult =
         permissionRequestResult
 
     override fun openDevice(device: UsbDeviceInfo): UsbConnection? {
