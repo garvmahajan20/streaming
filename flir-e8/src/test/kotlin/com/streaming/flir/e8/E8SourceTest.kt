@@ -427,9 +427,9 @@ class E8SourceTest {
         val v = source.visiblePreview.first()
 
         assertEquals("THERMAL", t.source)
-        assertEquals(320, t.width)
+        assertEquals(320, t.format.width)
         assertEquals("VISIBLE", v.source)
-        assertEquals(640, v.width)
+        assertEquals(640, v.format.width)
         source.disconnect()
     }
 
