@@ -112,7 +112,7 @@ internal class SimulatedE8Source(private val mode: SourceMode) : E8Source, Sourc
     override suspend fun capturePair(): CapturePair {
         val result = mutex.withLock {
             val id = connection.value.session
-            val selected = window.assess(id, SystemClock.elapsedRealtimeNanos(), faults.value.separateTiming)
+            val selected = window.assess(id, SystemClock.elapsedRealtimeNanos(), faults.value.separateTiming, preferRecent = true)
             val code = selected.problem
             if (code != null) {
                 throw CaptureException(DiagnosticEvent(Stage.CAPTURE, code, id, null, selected.detail()))

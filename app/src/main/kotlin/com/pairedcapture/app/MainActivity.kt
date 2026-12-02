@@ -119,6 +119,11 @@ private fun CaptureApp(model: CaptureViewModel) {
 
     BackHandler(page == Page.MEDIA && selected != null) { selected = null }
 
+    if (page == Page.CAPTURE) {
+        CaptureScreen(ui, model, anonymousSession, { anonymousSession = it.take(64) },
+            hand, { hand = it }, pose, { pose = it }, { page = Page.MEDIA }, { page = Page.DIAGNOSTICS })
+        return
+    }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
@@ -149,8 +154,7 @@ private fun CaptureApp(model: CaptureViewModel) {
             }
             HorizontalDivider(color = palette.outline)
             when (page) {
-                Page.CAPTURE -> CaptureScreen(ui, model,
-                    anonymousSession, { anonymousSession = it.take(64) }, hand, { hand = it }, pose, { pose = it })
+                Page.CAPTURE -> Unit
                 Page.MEDIA -> {
                     val entry = ui.entries.firstOrNull { it.id == selected }
                     if (entry != null) MediaDetail(entry, onBack = { selected = null })
@@ -180,7 +184,9 @@ private fun CaptureScreen(
     hand: String?,
     updateHand: (String?) -> Unit,
     pose: Boolean?,
-    updatePose: (Boolean?) -> Unit
+    updatePose: (Boolean?) -> Unit,
+    openMedia: () -> Unit,
+    openDiagnostics: () -> Unit
 ) {
     var showFaults by rememberSaveable { mutableStateOf(false) }
     var showStudy by rememberSaveable { mutableStateOf(false) }
@@ -190,90 +196,125 @@ private fun CaptureScreen(
         SourceMode.USB -> "E8"
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        if (BuildConfig.DEBUG) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                SourceMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = ui.mode == mode, enabled = !ui.changing && !ui.capturing,
-                        onClick = { model.changeMode(mode) },
-                        label = { Text(
-                            when (mode) {
-                                SourceMode.SIMULATED -> "Simulated"
-                                SourceMode.REPLAY -> "Replay"
-                                SourceMode.USB -> "E8 USB"
-                            }
-                        ) }
-                    )
+    var options by rememberSaveable { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        val pane: @Composable (Modifier, Feed, Picture?, Boolean) -> Unit = { modifier, feed, picture, stale ->
+            PreviewPane(modifier, "$fixtureLabel ${feed.label()}", picture, stale) {
+                model.displayed(feed, it.frame.session, it.frame.sequence)
+            }
+        }
+        if (maxHeight >= maxWidth) {
+            Column(Modifier.fillMaxSize()) {
+                pane(Modifier.fillMaxWidth().weight(1f), Feed.THERMAL, ui.thermal, ui.thermalStale)
+                pane(Modifier.fillMaxWidth().weight(1f), Feed.VISIBLE, ui.visible, ui.visibleStale)
+            }
+        } else {
+            Row(Modifier.fillMaxSize()) {
+                pane(Modifier.fillMaxHeight().weight(1f), Feed.THERMAL, ui.thermal, ui.thermalStale)
+                pane(Modifier.fillMaxHeight().weight(1f), Feed.VISIBLE, ui.visible, ui.visibleStale)
+            }
+        }
+        Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            ui.notice?.let { TextButton(onClick = openDiagnostics,
+                colors = ButtonDefaults.textButtonColors(containerColor = Color.Black.copy(alpha = .8f))) {
+                Text(it.observation, color = Color.White)
+            } }
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FilledTonalButton(onClick = openMedia) { Text("Media") }
+                Button(onClick = { model.capture(StudyMetadata(anonymousSession.trim(), hand, pose)) },
+                    enabled = ui.enabled,
+                    modifier = Modifier.size(72.dp).semantics { contentDescription = "Capture photo" },
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    contentPadding = PaddingValues(6.dp)) {
+                    Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = if (ui.enabled) 1f else .35f),
+                        androidx.compose.foundation.shape.CircleShape))
+                }
+                FilledTonalButton(onClick = { options = true }) { Text("Options") }
+            }
+        }
+    }
+    if (!options) return
+    androidx.compose.ui.window.Dialog(onDismissRequest = { options = false }) {
+        Surface(shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { options = false }) { Text("Done") }
+                    TextButton(onClick = { options = false; openDiagnostics() }) { Text("Diagnostics") }
+                }
+                if (BuildConfig.DEBUG) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        SourceMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = ui.mode == mode, enabled = !ui.changing && !ui.capturing,
+                                onClick = { model.changeMode(mode) },
+                                label = { Text(
+                                    when (mode) {
+                                        SourceMode.SIMULATED -> "Simulated"
+                                        SourceMode.REPLAY -> "Replay"
+                                        SourceMode.USB -> "E8 USB"
+                                    }
+                                ) }
+                            )
+                        }
+                    }
+                }
+                if (ui.mode != SourceMode.USB) {
+                    Text("Rendered thermal fixture · Synthetic timestamps", color = palette.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                if (ui.mode == SourceMode.USB && ui.thermalRenderedOnly) {
+                    Text(Code.THERMAL_RENDERED_ONLY.notice(Feed.THERMAL).observation, color = palette.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                ui.notice?.let {
+                    Surface(color = palette.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(it.observation, fontWeight = FontWeight.SemiBold)
+                            ui.details?.let { details -> Text(details, style = MaterialTheme.typography.bodySmall) }
+                            it.action?.let { action -> Text(action, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = model::retry, enabled = !ui.changing && !ui.capturing,
+                        modifier = Modifier.heightIn(min = 52.dp)) {
+                        Text(if (ui.report.events.lastOrNull { it.code != "STAGE_REACHED" }?.code == Code.USB_NO_DEVICE.name) "Scan again" else "Retry")
+                    }
+                }
+                TextButton(onClick = { showStudy = !showStudy }) { Text(if (showStudy) "Hide research metadata" else "Research metadata") }
+                if (showStudy) {
+                    OutlinedTextField(anonymousSession, updateSession, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Anonymous research session") })
+                    Text("Hand side")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Left", "Right").forEach { choice ->
+                            FilterChip(selected = hand == choice, onClick = { updateHand(if (hand == choice) null else choice) },
+                                label = { Text(choice) })
+                        }
+                    }
+                    Text("Closed-fist pose")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = pose == true, onClick = { updatePose(if (pose == true) null else true) },
+                            label = { Text("Yes") })
+                        FilterChip(selected = pose == false, onClick = { updatePose(if (pose == false) null else false) },
+                            label = { Text("No") })
+                    }
+                }
+                if (BuildConfig.DEBUG && ui.mode != SourceMode.USB) {
+                    TextButton(onClick = { showFaults = !showFaults }) { Text(if (showFaults) "Hide debug controls" else "Debug controls") }
+                    if (showFaults) FaultPanel(ui.faults, model::setFaults)
                 }
             }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            PreviewPane(Modifier.weight(1f), "$fixtureLabel Thermal", ui.thermal, ui.thermalStale,
-                onDisplay = { picture -> model.displayed(Feed.THERMAL, picture.frame.session, picture.frame.sequence) })
-            PreviewPane(Modifier.weight(1f), "$fixtureLabel Visible RGB", ui.visible, ui.visibleStale,
-                onDisplay = { picture -> model.displayed(Feed.VISIBLE, picture.frame.session, picture.frame.sequence) })
-        }
-        if (ui.mode != SourceMode.USB) {
-            Text("Rendered thermal fixture · Synthetic timestamps", color = palette.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall)
-        }
-        if (ui.mode == SourceMode.USB && ui.thermalRenderedOnly) {
-            Text(Code.THERMAL_RENDERED_ONLY.notice(Feed.THERMAL).observation, color = palette.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall)
-        }
-        ui.notice?.let {
-            Surface(color = palette.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
-                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(it.observation, fontWeight = FontWeight.SemiBold)
-                    ui.details?.let { details -> Text(details, style = MaterialTheme.typography.bodySmall) }
-                    it.action?.let { action -> Text(action, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = { model.capture(StudyMetadata(anonymousSession.trim(), hand, pose)) },
-                enabled = ui.enabled, modifier = Modifier.weight(1f).heightIn(min = 52.dp)
-            ) { Text(if (ui.capturing) "Saving pair…" else "Capture pair") }
-            OutlinedButton(onClick = model::retry, enabled = !ui.changing && !ui.capturing,
-                modifier = Modifier.heightIn(min = 52.dp)) {
-                Text(if (ui.report.events.lastOrNull { it.code != "STAGE_REACHED" }?.code == Code.USB_NO_DEVICE.name) "Scan again" else "Retry")
-            }
-        }
-        TextButton(onClick = { showStudy = !showStudy }) { Text(if (showStudy) "Hide research metadata" else "Research metadata") }
-        if (showStudy) {
-            OutlinedTextField(anonymousSession, updateSession, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Anonymous research session") })
-            Text("Hand side")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Left", "Right").forEach { choice ->
-                    FilterChip(selected = hand == choice, onClick = { updateHand(if (hand == choice) null else choice) },
-                        label = { Text(choice) })
-                }
-            }
-            Text("Closed-fist pose")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = pose == true, onClick = { updatePose(if (pose == true) null else true) },
-                    label = { Text("Yes") })
-                FilterChip(selected = pose == false, onClick = { updatePose(if (pose == false) null else false) },
-                    label = { Text("No") })
-            }
-        }
-        if (BuildConfig.DEBUG && ui.mode != SourceMode.USB) {
-            TextButton(onClick = { showFaults = !showFaults }) { Text(if (showFaults) "Hide debug controls" else "Debug controls") }
-            if (showFaults) FaultPanel(ui.faults, model::setFaults)
         }
     }
 }
 
 @Composable
 private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, stale: Boolean, onDisplay: (Picture) -> Unit) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(palette.surface),
-            contentAlignment = Alignment.Center) {
+    Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
             if (picture == null) {
                 Text("Waiting for frame", style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
             } else {
@@ -291,7 +332,7 @@ private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, st
                 Image(bitmap, title, Modifier.fillMaxSize().drawWithContent {
                     drawContent()
                     reportDisplay()
-                }, contentScale = ContentScale.Fit)
+                }, contentScale = ContentScale.Crop)
                 if (stale) {
                     Surface(Modifier.align(Alignment.BottomStart).padding(6.dp),
                         color = palette.surfaceVariant, shape = RoundedCornerShape(6.dp)) {
@@ -300,9 +341,9 @@ private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, st
                     }
                 }
             }
-        }
-        Text(picture?.frame?.format?.let { "${it.width} × ${it.height} · ${it.encoding}" } ?: "Format unknown",
-            color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        Text(title, Modifier.align(Alignment.TopStart).statusBarsPadding().padding(8.dp)
+            .background(Color.Black.copy(alpha = .72f), RoundedCornerShape(6.dp)).padding(6.dp),
+            color = Color.White, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -407,14 +448,14 @@ private fun DiagnosticsScreen(report: DiagnosticReport, copy: () -> Unit, export
         item { DiagnosticCard("Visible RGB", report.visible.summary()) }
         item { DiagnosticCard("Pairing", "Method: ${report.method ?: "unknown"}\n${report.pair}") }
         report.firstFailure?.let {
-            item { DiagnosticCard("First failure", "${it.stage} · ${it.code}\n${it.result}") }
+            item { DiagnosticCard("First failure", "${it.stage} · ${it.code}\n${it.detail()}") }
         }
         item { Text("Event timeline", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
         if (report.events.isEmpty()) item { Text("No events recorded.", color = palette.onSurfaceVariant) }
         items(report.events) { item ->
             DiagnosticCard("${item.stage} · ${item.code}",
                 "${item.at}\n${item.source?.label() ?: "Source unknown"} · ${item.session ?: "Session unknown"}\n" +
-                    "${item.elapsedNanos.millis()} · ${item.result}")
+                    "${item.elapsedNanos.millis()} · ${item.detail()}")
         }
     }
 }

@@ -78,7 +78,11 @@ data class DiagnosticEvent(
     val session: String?,
     val elapsedNanos: Long?,
     val result: String,
-    val source: Feed? = null
+    val source: Feed? = null,
+    val reportedAt: String? = Throwable().stackTrace.firstOrNull {
+        it.className != DiagnosticEvent::class.java.name
+    }?.toString(),
+    val exceptionFrames: List<String> = emptyList()
 )
 
 /** Optional source telemetry. The app owns presentation and report storage. */
