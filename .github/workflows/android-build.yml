@@ -31,12 +31,34 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install required Android SDK packages
+      - name: Install and configure Android SDK
+        shell: bash
         run: |
+          set -euo pipefail
+
           sdkmanager --install \
             "platforms;android-34" \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;36.0.0"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::Android SDK location not found"
+            exit 1
+          fi
+
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+
+          if [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s \
+              "$SDK_ROOT/platforms/android-37.0" \
+              "$SDK_ROOT/platforms/android-37"
+          fi
+
+          test -f "$SDK_ROOT/platforms/android-37/android.jar"
+
+          echo "Android API 37.0 configured successfully."
 
       - name: Run all unit tests
         run: |
@@ -65,12 +87,34 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install required Android SDK packages
+      - name: Install and configure Android SDK
+        shell: bash
         run: |
+          set -euo pipefail
+
           sdkmanager --install \
             "platforms;android-34" \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;36.0.0"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::Android SDK location not found"
+            exit 1
+          fi
+
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+
+          if [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s \
+              "$SDK_ROOT/platforms/android-37.0" \
+              "$SDK_ROOT/platforms/android-37"
+          fi
+
+          test -f "$SDK_ROOT/platforms/android-37/android.jar"
+
+          echo "Android API 37.0 configured successfully."
 
       - name: Build Debug APK
         run: |
