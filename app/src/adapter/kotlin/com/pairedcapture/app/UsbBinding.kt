@@ -94,18 +94,25 @@ private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Sourc
         },
         clock = MonotonicClock { SystemClock.elapsedRealtimeNanos() }
     )
+    private val phoneRgb = PhoneCameraRgbSource(context)
     override val thermalPreview = adapter.thermalPreview.filter(::currentFrame)
-    override val visiblePreview = adapter.visiblePreview.filter(::currentFrame)
+    override val visiblePreview = phoneRgb.frames.filter(::currentFrame)
 
     override suspend fun connect() {
         permissionRequestFailed = false
         status.value = disconnected.copy(stage = Stage.ENUMERATION)
+        val sessionId = status.value.session ?: "usb-${System.nanoTime()}"
+        phoneRgb.start(sessionId)
         withContext(Dispatchers.IO) { adapter.connect() }
-        if (adapter.state.value is E8State.Error) retire()
+        if (adapter.state.value is E8State.Error) {
+            phoneRgb.stop()
+            retire()
+        }
     }
 
     override suspend fun disconnect() {
         retire()
+        phoneRgb.stop()
         withContext(Dispatchers.IO) { adapter.disconnect() }
         status.value = disconnected
     }
