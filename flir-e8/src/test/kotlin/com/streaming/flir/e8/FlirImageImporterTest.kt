@@ -4,12 +4,17 @@ import com.streaming.flir.e8.diagnostics.DiagnosticCode
 import com.streaming.flir.e8.media.FlirImageImportResult
 import com.streaming.flir.e8.media.FlirImageImporter
 import com.streaming.flir.e8.media.FlirImageKind
+import com.streaming.flir.e8.media.FlirRecordType
+import com.streaming.flir.e8.media.RawThermalEncoding
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class FlirImageImporterTest {
 
@@ -39,12 +44,27 @@ class FlirImageImporterTest {
         }
 
         if (includeFlirFffApp1) {
-            // Synthetic FLIR APP1 segment with "FLIR\0" + 3-byte chunk header + "FFF\0"
-            val flirPayload = byteArrayOf(
-                0x46, 0x4C, 0x49, 0x52, 0x00, // FLIR\0
-                0x01, 0x00, 0x01,             // chunk index/count
-                0x46, 0x46, 0x46, 0x00        // FFF\0
-            )
+            val rawHeader = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(2, width.toShort())
+                putShort(4, height.toShort())
+            }.array()
+            val rawPixels = ByteArray(width * height * 2)
+            val rawRecord = rawHeader + rawPixels
+            val fffSize = 64 + 32 + rawRecord.size
+            val fff = ByteArray(fffSize)
+            byteArrayOf(0x46, 0x46, 0x46, 0x00).copyInto(fff, 0)
+            ByteBuffer.wrap(fff).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(20, 100)
+                putInt(24, 64)
+                putInt(28, 1)
+                putShort(64, FlirRecordType.RAW_DATA.id.toShort())
+                putInt(64 + 12, 96)
+                putInt(64 + 16, rawRecord.size)
+            }
+            rawRecord.copyInto(fff, 96)
+
+            val flirHeader = byteArrayOf(0x46, 0x4C, 0x49, 0x52, 0x00, 0x01, 0x00, 0x01)
+            val flirPayload = flirHeader + fff
             val len = flirPayload.size + 2
             out.write(0xFF); out.write(0xE1)
             out.write((len ushr 8) and 0xFF); out.write(len and 0xFF)
@@ -80,28 +100,30 @@ class FlirImageImporterTest {
     }
 
     @Test
-    fun `importJpeg preserves original bytes and detects synthetic FLIR FFF 320x240 thermal`() {
-        val jpeg = buildSyntheticJpeg(320, 240, includeExifOrientation90 = true, includeFlirFffApp1 = true)
+    fun `importJpeg preserves original bytes and extracts synthetic FLIR FFF 4x2 thermal`() {
+        val jpeg = buildSyntheticJpeg(4, 2, includeExifOrientation90 = true, includeFlirFffApp1 = true)
         val result = FlirImageImporter.importJpeg(jpeg)
 
         assertTrue(result is FlirImageImportResult.Success)
         val success = result as FlirImageImportResult.Success
         assertArrayEquals(jpeg, success.originalBytes)
-        assertEquals(320, success.metadata.width)
-        assertEquals(240, success.metadata.height)
+        assertEquals(4, success.metadata.width)
+        assertEquals(2, success.metadata.height)
         assertEquals(90, success.metadata.orientationDegrees)
         assertTrue(success.metadata.hasExifApp1)
         assertTrue(success.metadata.hasFlirFffApp1)
         assertTrue(success.metadata.isRadiometric)
+        assertNotNull(success.metadata.fffContainer?.rawThermal)
+        assertEquals(RawThermalEncoding.RAW_16BIT_LE, success.metadata.fffContainer?.rawThermal?.encoding)
         assertEquals(FlirImageKind.RADIOMETRIC_THERMAL, success.metadata.kind)
     }
 
     @Test
-    fun `importJpeg classifies 640x480 non-radiometric JPEG as VISIBLE_JPEG`() {
+    fun `importJpeg classifies arbitrary 640x480 JPEG without FLIR provenance as UNKNOWN`() {
         val jpeg = buildSyntheticJpeg(640, 480, includeExifOrientation90 = false, includeFlirFffApp1 = false)
         val result = FlirImageImporter.importJpeg(jpeg) as FlirImageImportResult.Success
 
         assertFalse(result.metadata.isRadiometric)
-        assertEquals(FlirImageKind.VISIBLE_JPEG, result.metadata.kind)
+        assertEquals(FlirImageKind.UNKNOWN, result.metadata.kind)
     }
 }

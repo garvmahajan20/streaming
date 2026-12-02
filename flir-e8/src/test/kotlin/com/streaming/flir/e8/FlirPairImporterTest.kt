@@ -16,14 +16,16 @@ class FlirPairImporterTest {
 
     private fun thermalMeta() = FlirImageMetadata(
         width = 320, height = 240, orientationDegrees = 0,
-        hasExifApp1 = true, hasFlirFffApp1 = true, exifDateTimeOriginal = null,
-        isRadiometric = true, kind = FlirImageKind.RADIOMETRIC_THERMAL
+        hasExifApp1 = true, hasFlirFffApp1 = true, make = "FLIR", model = "E8",
+        timestamp = null, isRadiometric = true, fffContainer = null,
+        kind = FlirImageKind.RADIOMETRIC_THERMAL
     )
 
     private fun visibleMeta() = FlirImageMetadata(
         width = 640, height = 480, orientationDegrees = 0,
-        hasExifApp1 = true, hasFlirFffApp1 = false, exifDateTimeOriginal = null,
-        isRadiometric = false, kind = FlirImageKind.VISIBLE_JPEG
+        hasExifApp1 = true, hasFlirFffApp1 = false, make = "FLIR", model = "E8",
+        timestamp = null, isRadiometric = false, fffContainer = null,
+        kind = FlirImageKind.VISIBLE_JPEG
     )
 
     private fun msxMeta() = thermalMeta().copy(width = 640, height = 480, kind = FlirImageKind.MSX_OR_COMPOSITE)

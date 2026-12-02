@@ -69,12 +69,12 @@ object FlirPairImporter {
             )
         }
 
-        val tMs = thermalCandidate.captureTimestampMs
-        val vMs = visibleCandidate.captureTimestampMs
+        val tMs = thermalCandidate.captureTimestampMs ?: thermalCandidate.metadata.timestamp?.epochMillisUtc
+        val vMs = visibleCandidate.captureTimestampMs ?: visibleCandidate.metadata.timestamp?.epochMillisUtc
         if (tMs == null || vMs == null) {
             return ImportedPairResult.Unpaired(
                 code = DiagnosticCode.PAIR_UNAVAILABLE,
-                reason = "Cannot pair images with missing capture timestamps"
+                reason = "Cannot pair images with missing or timezone-less capture timestamps"
             )
         }
 
