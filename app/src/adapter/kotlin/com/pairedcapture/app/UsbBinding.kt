@@ -82,6 +82,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     @Volatile private var thermalProvenanceReported = false
     @Volatile private var connectionStartedNanos: Long = 0L
     @Volatile private var streamReadiness: UvcStreamReadiness? = null
+    @Volatile private var requestedMode = UvcPreviewMode("MJPEG", 640, 480)
+    @Volatile private var modeEvidence = ""
     private fun createCameraStateCallback(
         expectedCamera: MultiCameraClient.ICamera,
         expectedDeviceId: Int,
@@ -99,13 +101,13 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     callbackGate.opened(callbackSession, callbackGeneration)
                     val sizes = self.getAllPreviewSizes().map { "UVC supported size ${it.width}x${it.height}" }
                     publishState(Stage.OPEN, capabilities = state.value.capabilities.copy(thermalLive = false,
-                        observedModes = listOf("UVC opened; awaiting valid NV21 callback; requested 640x480 MJPEG") + sizes))
+                        observedModes = listOf("UVC opened; awaiting valid NV21 callback; requested $requestedMode", modeEvidence) + sizes))
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     val timeout = Runnable {
                         if (camera === expectedCamera && session == callbackSession && generation.get() == callbackGeneration &&
                             streamReadiness?.firstFrame == null) {
                             emit(Stage.START, Code.STREAM_FIRST_FRAME_TIMEOUT,
-                                "AUSBC opened but no valid NV21 frame arrived within ${UVC_FIRST_FRAME_TIMEOUT_MILLIS} ms")
+                                "AUSBC opened but no valid NV21 frame arrived within ${UVC_FIRST_FRAME_TIMEOUT_MILLIS} ms. Requested $requestedMode. $modeEvidence")
                         }
                     }
                     firstFrameTimeout = timeout
@@ -167,12 +169,28 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             if (camera != null || !callbackDeduplicator.beginConnection(selected.deviceId)) return
             try {
                 callbackGate.begin(pending.session, pending.generation)
+                val control = checkNotNull(ctrlBlock) { "Missing USB control block for device ${selected.deviceId}" }
+                val modes = advertisedPreviewModes(control.rawDescriptors ?: byteArrayOf())
+                val facilityE8 = selected.vendorId == 0x09cb && selected.productId == 0x1007
+                val preferred = if (facilityE8) UvcPreviewMode("YUY2", 320, 240) else UvcPreviewMode("MJPEG", 640, 480)
+                val compatible = modes.filter { it.encoding in setOf("YUY2", "YUYV", "MJPEG") }
+                modeEvidence = if (modes.isEmpty()) "USB mode descriptors unavailable; trying $preferred"
+                    else "Advertised UVC modes: ${modes.joinToString()}"
+                if (modes.isNotEmpty() && compatible.isEmpty()) {
+                    callbackDeduplicator.finishConnection(selected.deviceId)
+                    emit(Stage.NEGOTIATION, Code.STREAM_MODE_UNAVAILABLE,
+                        "$modeEvidence. This decoder requires YUY2/YUYV or MJPEG.")
+                    return
+                }
+                requestedMode = compatible.firstOrNull { it == preferred }
+                    ?: compatible.firstOrNull { it.width == preferred.width && it.height == preferred.height }
+                    ?: compatible.firstOrNull() ?: preferred
                 val instance = CameraUVC(appContext, selected)
                 activeDeviceId = selected.deviceId
                 camera = instance
                 connectionStartedNanos = SystemClock.elapsedRealtimeNanos()
                 streamReadiness = UvcStreamReadiness(connectionStartedNanos)
-                instance.setUsbControlBlock(checkNotNull(ctrlBlock) { "AUSBC returned no USB control block for device ${selected.deviceId}" })
+                instance.setUsbControlBlock(control)
                 instance.setCameraStateCallBack(createCameraStateCallback(instance, selected.deviceId,
                     pending.session, pending.generation))
                 instance.addPreviewDataCallBack(createThermalCallback(instance, selected.deviceId,
@@ -187,18 +205,19 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 // AUSBC/libuvc owns interface claim, negotiation and native stream lifecycle.
                 val timeout = Runnable {
                     if (!stopped && camera === instance && generation.get() == pending.generation && !opened)
-                        emit(Stage.OPEN, Code.USB_OPEN_FAILED, "No AUSBC open-state callback within 10 seconds for device ${selected.deviceId}; requested 640x480 MJPEG. Retry the USB connection.")
+                        emit(Stage.OPEN, Code.USB_OPEN_FAILED, "No AUSBC open-state callback within 10 seconds for device ${selected.deviceId}; requested $requestedMode. Retry the USB connection.")
                 }
                 openTimeout = timeout
                 connectionHandler.postDelayed(timeout, 10_000L)
-                instance.openCamera(null, CameraRequest.Builder().setPreviewWidth(640).setPreviewHeight(480)
-                    .setPreviewFormat(CameraRequest.PreviewFormat.FORMAT_MJPEG)
+                instance.openCamera(null, CameraRequest.Builder().setPreviewWidth(requestedMode.width).setPreviewHeight(requestedMode.height)
+                    .setPreviewFormat(if (requestedMode.encoding == "MJPEG") CameraRequest.PreviewFormat.FORMAT_MJPEG
+                        else CameraRequest.PreviewFormat.FORMAT_YUYV)
                     .setRawPreviewData(true).setAudioSource(CameraRequest.AudioSource.NONE).create())
             } catch (error: Exception) {
                 callbackDeduplicator.finishConnection(selected.deviceId)
                 activeDeviceId = null
                 camera = null
-                emit(Stage.NEGOTIATION, Code.STREAM_START_FAILED, "Opening UVC device ${selected.deviceId} at 640x480 MJPEG: ${error.message ?: error.javaClass.simpleName}", cause = error)
+                emit(Stage.NEGOTIATION, Code.STREAM_START_FAILED, "Opening UVC device ${selected.deviceId} ($modeEvidence): ${error.message ?: error.javaClass.simpleName}", cause = error)
             }
         }
         override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
@@ -245,7 +264,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 AcquisitionType.UVC_CALLBACK_PAYLOAD)
             val prior = state.value.capabilities
             publishState(Stage.STREAMING, capabilities = prior.copy(thermalLive = true,
-                observedModes = listOf("Requested UVC 640x480 MJPEG; callback actual ${metadata.encoding} " +
+                observedModes = listOf("Requested UVC $requestedMode; callback actual ${metadata.encoding} " +
                     "${metadata.width}x${metadata.height}; firstFrameAfterNanos=${firstFrame.delayNanos}") +
                     prior.observedModes.filterNot { it.startsWith("Requested UVC") || it.startsWith("UVC callback actual") }))
             if (isFirstFrame) emit(Stage.STREAMING, Code.UVC_FIRST_FRAME,
