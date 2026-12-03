@@ -22,7 +22,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filter
 
@@ -42,6 +41,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     private val connectionHandler = Handler(Looper.getMainLooper())
     private var scheduledSelection: Runnable? = null
     @Volatile private var firstFrameTimeout: Runnable? = null
+    private var openTimeout: Runnable? = null
     @Volatile private var candidateInventory: List<String> = emptyList()
     private val lastPhoneAnalysisFailure = AtomicLong(0L)
     private val phone = PhoneCameraRgbSource(appContext) { error ->
@@ -49,7 +49,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         val previous = lastPhoneAnalysisFailure.get()
         if (now - previous >= 5_000 && lastPhoneAnalysisFailure.compareAndSet(previous, now)) {
             emit(Stage.STREAMING, Code.FRAME_FORMAT_UNSUPPORTED,
-                "CameraX analysis frame rejected: ${error.message ?: error.javaClass.simpleName}", Feed.VISIBLE)
+                "CameraX analysis frame rejected: ${error.message ?: error.javaClass.simpleName}", Feed.VISIBLE, error)
         }
     }
     private val mutableState = MutableStateFlow(E8State(SourceMode.USB, usb = UsbInfo(adapter = "AUSBC / libuvc")))
@@ -66,6 +66,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             publishState(stage, capabilities = capabilities)
         }
     }
+    private var phonePreviewTimeout: Runnable? = null
     override val thermalPreview = thermalFrames.asSharedFlow()
     override val visiblePreview = visibleFrames
     private val generation = AtomicLong(0L)
@@ -90,6 +91,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         override fun onCameraState(self: MultiCameraClient.ICamera, code: ICameraStateCallBack.State, msg: String?) {
             if (self !== expectedCamera || camera !== expectedCamera || stopped ||
                 session != callbackSession || generation.get() != callbackGeneration || activeDeviceId != expectedDeviceId) return
+            openTimeout?.let(connectionHandler::removeCallbacks)
+            openTimeout = null
             when (code) {
                 ICameraStateCallBack.State.OPENED -> {
                     opened = true
@@ -169,7 +172,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 camera = instance
                 connectionStartedNanos = SystemClock.elapsedRealtimeNanos()
                 streamReadiness = UvcStreamReadiness(connectionStartedNanos)
-                instance.setUsbControlBlock(ctrlBlock)
+                instance.setUsbControlBlock(checkNotNull(ctrlBlock) { "AUSBC returned no USB control block for device ${selected.deviceId}" })
                 instance.setCameraStateCallBack(createCameraStateCallback(instance, selected.deviceId,
                     pending.session, pending.generation))
                 instance.addPreviewDataCallBack(createThermalCallback(instance, selected.deviceId,
@@ -182,6 +185,12 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     }
                 ))
                 // AUSBC/libuvc owns interface claim, negotiation and native stream lifecycle.
+                val timeout = Runnable {
+                    if (!stopped && camera === instance && generation.get() == pending.generation && !opened)
+                        emit(Stage.OPEN, Code.USB_OPEN_FAILED, "No AUSBC open-state callback within 10 seconds for device ${selected.deviceId}; requested 640x480 MJPEG. Retry the USB connection.")
+                }
+                openTimeout = timeout
+                connectionHandler.postDelayed(timeout, 10_000L)
                 instance.openCamera(null, CameraRequest.Builder().setPreviewWidth(640).setPreviewHeight(480)
                     .setPreviewFormat(CameraRequest.PreviewFormat.FORMAT_MJPEG)
                     .setRawPreviewData(true).setAudioSource(CameraRequest.AudioSource.NONE).create())
@@ -189,7 +198,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 callbackDeduplicator.finishConnection(selected.deviceId)
                 activeDeviceId = null
                 camera = null
-                emit(Stage.NEGOTIATION, Code.STREAM_START_FAILED, "${error.javaClass.simpleName}: ${error.message ?: "AUSBC open failed"}")
+                emit(Stage.NEGOTIATION, Code.STREAM_START_FAILED, "Opening UVC device ${selected.deviceId} at 640x480 MJPEG: ${error.message ?: error.javaClass.simpleName}", cause = error)
             }
         }
         override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
@@ -200,7 +209,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             val pending = pendingConnections.remove(id)
             callbackDeduplicator.permissionResolved(id)
             if (pending != null && pending.session == session && pending.generation == generation.get()) {
-                emit(Stage.PERMISSION, Code.USB_PERMISSION_DENIED, "AUSBC USB permission request was cancelled")
+                publishState(Stage.PERMISSION, permission = "Cancelled")
+                emit(Stage.PERMISSION, Code.USB_PERMISSION_DENIED, "AUSBC permission request cancelled for USB device $id. Retry and respond to the Android prompt.")
             }
         }
     }
@@ -268,12 +278,9 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             emit(Stage.ENUMERATION, Code.USB_HOST_UNAVAILABLE, "This Android device does not declare USB host support")
         }
         client.register()
-        val devices = runCatching { enumerateDevices() }.getOrDefault(emptyList())
-        updateInventory(devices)
-        if (devices.isEmpty()) emit(Stage.ENUMERATION, Code.USB_NO_DEVICE, "Android detected no USB devices")
-        else scheduleDeviceSelection(0L)
+        discoverAndRequestDevice()
         if (phone.hasCameraPermission()) startPhoneCamera(activeSession)
-        else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source")
+        else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source", Feed.VISIBLE)
     }
 
     private fun enumerateDevices(): List<UsbDevice> = (client.getDeviceList().orEmpty() + usbManager.deviceList.values)
@@ -300,9 +307,9 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     }
 
     private fun discoverAndRequestDevice() {
-        val devices = runCatching { enumerateDevices() }.getOrElse { error ->
-            emit(Stage.ENUMERATION, Code.USB_DEVICE_UNRECOGNIZED,
-                "USB enumeration failed: ${error.message ?: error.javaClass.simpleName}")
+        val devices = try { enumerateDevices() } catch (error: Exception) {
+            emit(Stage.ENUMERATION, Code.USB_ENUMERATION_FAILED,
+                "Reading the Android/AUSBC USB inventory failed: ${error.message ?: error.javaClass.simpleName}", cause = error)
             return
         }
         updateInventory(devices)
@@ -324,11 +331,18 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     productId = device.productId, permission = if (usbManager.hasPermission(device)) "Granted" else "Requesting AUSBC permission"))
                 try {
                     client.requestPermission(device)
+                    connectionHandler.postDelayed({
+                        if (pendingConnections[device.deviceId] == pending && generation.get() == activeGeneration &&
+                            session == activeSession && !stopped) {
+                            emit(Stage.PERMISSION, Code.USB_PERMISSION_PENDING,
+                                "No AUSBC permission/connection callback after 15 seconds for ${selection.candidate.diagnosticLabel()}. Check the Android USB prompt, then retry.")
+                        }
+                    }, 15_000L)
                 } catch (error: Exception) {
                     pendingConnections.remove(device.deviceId, pending)
                     callbackDeduplicator.clear(device.deviceId)
                     emit(Stage.PERMISSION, Code.USB_PERMISSION_REQUEST_FAILED,
-                        "AUSBC permission request failed: ${error.message ?: error.javaClass.simpleName}")
+                        "AUSBC permission request for device ${device.deviceId} failed: ${error.message ?: error.javaClass.simpleName}", cause = error)
                 }
             }
             is UvcSelection.Ambiguous -> {
@@ -361,16 +375,26 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         if (sessionId != session) return
         try {
             phone.start(sessionId)
+            phonePreviewTimeout?.let(connectionHandler::removeCallbacks)
+            val timeout = Runnable {
+                if (!stopped && session == sessionId && !state.value.capabilities.visibleLive)
+                    emit(Stage.START, Code.STREAM_FIRST_FRAME_TIMEOUT,
+                        "Rear CameraX bound successfully but no valid RGB preview arrived in 8 seconds.", Feed.VISIBLE)
+            }
+            phonePreviewTimeout = timeout
+            connectionHandler.postDelayed(timeout, UVC_FIRST_FRAME_TIMEOUT_MILLIS)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SecurityException) {
-            emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, e.message ?: "CAMERA permission is required")
+            emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, e.message ?: "CAMERA permission is required", Feed.VISIBLE, e)
         } catch (e: Exception) {
-            emit(Stage.START, Code.PHONE_CAMERA_START_FAILED, "${e.javaClass.simpleName}: ${e.message ?: "CameraX failed"}")
+            emit(Stage.START, Code.PHONE_CAMERA_START_FAILED, "Starting rear camera preview and still capture: ${e.message ?: e.javaClass.simpleName}", Feed.VISIBLE, e)
         }
     }
 
     override suspend fun stopPhoneCamera() {
+        phonePreviewTimeout?.let(connectionHandler::removeCallbacks)
+        phonePreviewTimeout = null
         phone.stop()
         publishState(state.value.stage, capabilities = state.value.capabilities.copy(visibleLive = false))
     }
@@ -404,20 +428,22 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             "Candidates=${candidateInventory.joinToString()}; selected=${selected!!.deviceId}; " +
                 "VID=0x%04X PID=0x%04X".format(selected!!.vendorId, selected!!.productId)
         }
+        var permissionVerified = false
         recordCheck("usbPermission") {
             val device = checkNotNull(selected) { "No unambiguous UVC device selected" }
             check(usbManager.hasPermission(device)) { "USB permission is not granted for deviceId=${device.deviceId}" }
+            permissionVerified = true
             "USB permission granted for deviceId=${device.deviceId}"
         }
         var validThermal: PreviewFrame? = null
-        recordCheck("uvcFrameArrival") {
+        if (permissionVerified) recordCheck("uvcFrameArrival") {
             check(activeSession != null) { "No active application session" }
             check(activeSession == session && activeGeneration == generation.get()) { "UVC generation changed during preflight" }
             val latest = latestThermal?.takeIf { frame ->
                 frame.session == activeSession && frame.sourceGeneration == activeGeneration &&
                     frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())?.let { it <= 600_000_000L } == true
             }
-            val frame = latest ?: withTimeout(10_000) {
+            val frame = latest ?: withCameraDeadline(10_000, "Waiting for a fresh USB NV21 callback from device $selectedDeviceId") {
                 thermalFrames.first { candidate ->
                     candidate.session == activeSession && candidate.sourceGeneration == activeGeneration &&
                         candidate.timing.ageAt(SystemClock.elapsedRealtimeNanos())?.let { it <= 600_000_000L } == true
@@ -431,7 +457,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             "${frame.format.encoding} ${frame.format.width}x${frame.format.height}, ${frame.pixels.size} bytes, " +
                 "sequence=${frame.sequence}, age=${frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())} ns, " +
                 "generation=${frame.sourceGeneration}; ${state.value.capabilities.observedModes.firstOrNull { it.startsWith("Requested UVC") } ?: "negotiated mode unknown"}"
-        }
+        } else checks += PreflightCheck("uvcFrameArrival", false, "Not run: USB selection and permission are required", skipped = true)
         val phonePermission = runPreflightCheck("cameraPermission") {
             check(phone.hasCameraPermission()) { "Android CAMERA permission is not granted" }
             "Android CAMERA permission granted"
@@ -441,7 +467,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             recordCheck("cameraXRearPreview") {
                 check(activeSession != null && activeSession == session) { "Application session changed" }
                 phone.start(activeSession!!)
-                val frame = withTimeout(10_000) {
+                val frame = withCameraDeadline(10_000, "Waiting for the first current rear camera RGB frame") {
                     phone.frames.first { candidate -> phone.isCurrent(candidate) && candidate.session == activeSession }
                 }
                 check(frame.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB &&
@@ -451,11 +477,11 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     "sequence=${frame.sequence}, rotation=${frame.format.orientationDegrees}°, " +
                     "generation=${frame.sourceGeneration}, age=${frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())} ns"
             }
-        } else checks += PreflightCheck("cameraXRearPreview", false, "Not run: CAMERA permission check failed")
+        } else checks += PreflightCheck("cameraXRearPreview", false, "Not run: CAMERA permission check failed", skipped = true)
 
-        if (selected != null && usbManager.hasPermission(selected) && validThermal != null && visiblePreview != null) {
+        if (permissionVerified && validThermal != null && visiblePreview != null) {
             recordCheck("disposablePairedAcquisition") {
-                val pair = withTimeout(10_000) { capturePair() }
+                val pair = withCameraDeadline(10_000, "Acquiring a disposable USB thermal and phone RGB pair") { capturePair() }
                 val validated = PairedCaptureValidation.validate(pair, checkNotNull(activeSession), SourceMode.USB,
                     SystemClock.elapsedRealtimeNanos())
                 check(session == activeSession && generation.get() == activeGeneration) { "Source generation changed during paired acquisition" }
@@ -466,7 +492,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     "arrivalOffset=${validated.differenceNanos} ns; hardware synchronized=false"
             }
         } else checks += PreflightCheck("disposablePairedAcquisition", false,
-            "Not run: a valid UVC frame and rear CameraX preview are both required")
+            "Not run: a valid UVC frame and rear CameraX preview are both required", skipped = true)
         return checks
     }
 
@@ -480,7 +506,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         val visible = try { phone.captureStillFrame(activeSession) }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.PHONE_STILL_CAPTURE_FAILED,
-            activeSession, null, "CameraX still capture failed: ${e.message ?: e.javaClass.simpleName}"), e) }
+            activeSession, null, "CameraX still capture failed: ${e.message ?: e.javaClass.simpleName}", Feed.VISIBLE), e) }
         val thermal = latestThermal ?: throw captureError(Code.PAIR_UNAVAILABLE, "No UVC thermal callback frame is available")
         if (session != activeSession || visible.session != activeSession || thermal.session != activeSession ||
             thermal.sourceGeneration != generation.get() || !phone.isCurrent(visible))
@@ -489,7 +515,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         val thermalAge = thermal.timing.ageAt(capturedAt) ?: throw captureError(Code.PAIR_UNAVAILABLE, "UVC frame clock is invalid")
         val visibleAge = visible.timing.ageAt(capturedAt) ?: throw captureError(Code.PAIR_UNAVAILABLE, "CameraX still clock is invalid")
         if (thermalAge > 600_000_000L || visibleAge > 600_000_000L)
-            throw captureError(Code.PAIR_UNAVAILABLE, "A source image is older than 600 ms")
+            throw captureError(Code.PAIR_UNAVAILABLE, "Stale shutter pair: USB frame age=${thermalAge.millis()}, phone still age=${visibleAge.millis()}, maximum=600 ms")
         val offset = kotlin.math.abs(thermalAge - visibleAge)
         if (offset > 100_000_000L) throw captureError(Code.PAIR_TOO_FAR_APART, "Frame arrival times differ by ${offset / 1_000_000} ms")
         return CapturePair(thermal.original("AUSBC decoded UVC callback - NV21"),
@@ -538,8 +564,10 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         mutableState.value = E8State(SourceMode.USB, stage, session, capabilities, usb.copy(permission = permission))
     }
 
-    private fun emit(stage: Stage, code: Code, detail: String, feed: Feed = Feed.THERMAL) {
-        diagnostics.tryEmit(DiagnosticEvent(stage, code, session, null, detail, feed))
+    private fun emit(stage: Stage, code: Code, detail: String, feed: Feed = Feed.THERMAL, cause: Throwable? = null) {
+        val caller = Throwable().stackTrace.firstOrNull { it.methodName != "emit" && !it.methodName.startsWith("emit$") }
+        val event = DiagnosticEvent(stage, code, session, null, detail, feed, reportedAt = caller?.toString())
+        diagnostics.tryEmit(cause?.let { event.withTrace(it) } ?: event)
     }
 
     private fun captureError(code: Code, message: String) = CaptureException(

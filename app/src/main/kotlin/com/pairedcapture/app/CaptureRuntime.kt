@@ -183,24 +183,32 @@ internal object PairedCaptureValidation {
         val thermalAge = pair.thermal.timing.ageAt(nowNanos)
         val visibleAge = pair.visible.timing.ageAt(nowNanos)
         val offset = if (thermalAge != null && visibleAge != null) abs(thermalAge - visibleAge) else null
-        val code = when {
-            pair.session != expectedSession || pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE ||
-                (mode == SourceMode.USB && pair.thermal.sourceIdentity != PhysicalSourceId.FLIR_E8_THERMAL_UVC) ||
-                (mode == SourceMode.USB && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB) ||
-                (mode == SourceMode.USB && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD) ||
-                (mode == SourceMode.USB && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL) ||
-                (mode == SourceMode.USB && (pair.thermal.sessionId != expectedSession || pair.visible.sessionId != expectedSession)) ||
-                (mode == SourceMode.USB && (pair.thermal.sourceGeneration <= 0L || pair.visible.sourceGeneration <= 0L)) ||
-                pair.captureRequestId.isBlank() || pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
-                thermalAge == null || visibleAge == null || thermalAge > 600_000_000L || visibleAge > 600_000_000L ->
-                Code.PAIR_UNAVAILABLE
-            pair.method == PairMethod.NEAREST_FRESH && offset != null && offset > 100_000_000L ->
-                Code.PAIR_TOO_FAR_APART
+        val usb = mode == SourceMode.USB
+        val reason = when {
+            pair.session != expectedSession -> "The capture belongs to an earlier session"
+            pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE -> "Unexpected image channel"
+            usb && pair.thermal.sourceIdentity != PhysicalSourceId.FLIR_E8_THERMAL_UVC -> "Unexpected USB thermal source"
+            usb && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB -> "Unexpected rear RGB source"
+            usb && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD -> "Thermal image is not a USB callback"
+            usb && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL -> "RGB image is not a CameraX still"
+            usb && (pair.thermal.sessionId != expectedSession || pair.visible.sessionId != expectedSession) -> "Image session mismatch"
+            usb && (pair.thermal.sourceGeneration <= 0 || pair.visible.sourceGeneration <= 0) -> "Missing source generation"
+            pair.captureRequestId.isBlank() -> "Missing shutter request ID"
+            pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 -> "Empty image payload"
+            thermalAge == null || visibleAge == null -> "Invalid image arrival timestamp or clock"
+            thermalAge > MAX_AGE_NANOS || visibleAge > MAX_AGE_NANOS -> "Image exceeds the freshness limit"
             else -> null
         }
-        if (code != null) {
+        val skewExceeded = pair.method == PairMethod.NEAREST_FRESH && offset != null && offset > MAX_OFFSET_NANOS
+        if (reason != null || skewExceeded) {
+            val code = if (reason != null) Code.PAIR_UNAVAILABLE else Code.PAIR_TOO_FAR_APART
             throw CaptureException(DiagnosticEvent(Stage.CAPTURE, code, expectedSession, null,
-                "Acquired images failed session, provenance, freshness or timing validation"))
+                "${reason ?: "Frame arrival offset exceeds the limit"}: session=${pair.session}, expected=$expectedSession, requestId=${pair.captureRequestId}; " +
+                    "thermal=${pair.thermal.source}/${pair.thermal.sourceIdentity}/${pair.thermal.acquisitionType}, " +
+                    "session=${pair.thermal.sessionId}, generation=${pair.thermal.sourceGeneration}, bytes=${pair.thermal.bytes.size}, ageNs=$thermalAge; " +
+                    "visible=${pair.visible.source}/${pair.visible.sourceIdentity}/${pair.visible.acquisitionType}, " +
+                    "session=${pair.visible.sessionId}, generation=${pair.visible.sourceGeneration}, bytes=${pair.visible.bytes.size}, ageNs=$visibleAge; " +
+                    "maxAgeNs=$MAX_AGE_NANOS, offsetNs=$offset, maxOffsetNs=$MAX_OFFSET_NANOS"))
         }
         return pair.copy(
             differenceNanos = if (pair.method == PairMethod.NEAREST_FRESH) offset else pair.differenceNanos ?: offset,
