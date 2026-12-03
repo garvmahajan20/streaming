@@ -30,12 +30,13 @@ private const val UVC_FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
 
 /** AUSBC is the sole USB owner: it handles discovery, permission, UVC negotiation and native streaming. */
 private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, PhoneCameraSession, SourceShutdown,
-    DiagnosticPreflight, CapturePairCurrentness {
+    DiagnosticPreflight, CapturePairCurrentness, UsbForegroundSession {
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
     private val configuredVendor = BuildConfig.FLIR_E8_VENDOR_ID
     private val configuredProduct = BuildConfig.FLIR_E8_PRODUCT_ID
-    private data class PendingConnection(val session: String, val generation: Long, val deviceId: Int)
+    private data class PendingConnection(val session: String, val generation: Long, val deviceId: Int,
+        val requestedAtElapsedMillis: Long)
     private val pendingConnections = java.util.concurrent.ConcurrentHashMap<Int, PendingConnection>()
     private val callbackDeduplicator = UsbCallbackDeduplicator()
     private val connectionHandler = Handler(Looper.getMainLooper())
@@ -106,6 +107,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     val timeout = Runnable {
                         if (camera === expectedCamera && session == callbackSession && generation.get() == callbackGeneration &&
                             streamReadiness?.firstFrame == null) {
+                            firstFrameTimeout = null
                             emit(Stage.START, Code.STREAM_FIRST_FRAME_TIMEOUT,
                                 "AUSBC opened but no valid NV21 frame arrived within ${UVC_FIRST_FRAME_TIMEOUT_MILLIS} ms. Requested $requestedMode. $modeEvidence")
                         }
@@ -115,6 +117,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 }
                 ICameraStateCallBack.State.CLOSED -> {
                     opened = false
+                    latestThermal = null
+                    streamReadiness = null
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
@@ -123,6 +127,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 }
                 ICameraStateCallBack.State.ERROR -> {
                     opened = false
+                    latestThermal = null
+                    streamReadiness = null
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
@@ -204,8 +210,10 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 ))
                 // AUSBC/libuvc owns interface claim, negotiation and native stream lifecycle.
                 val timeout = Runnable {
-                    if (!stopped && camera === instance && generation.get() == pending.generation && !opened)
+                    if (!stopped && camera === instance && generation.get() == pending.generation && !opened) {
+                        openTimeout = null
                         emit(Stage.OPEN, Code.USB_OPEN_FAILED, "No AUSBC open-state callback within 10 seconds for device ${selected.deviceId}; requested $requestedMode. Retry the USB connection.")
+                    }
                 }
                 openTimeout = timeout
                 connectionHandler.postDelayed(timeout, 10_000L)
@@ -344,7 +352,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     !callbackDeduplicator.beginPermission(device.deviceId)) return
                 val activeSession = session ?: run { callbackDeduplicator.clear(device.deviceId); return }
                 val activeGeneration = generation.get()
-                val pending = PendingConnection(activeSession, activeGeneration, device.deviceId)
+                val pending = PendingConnection(activeSession, activeGeneration, device.deviceId,
+                    SystemClock.elapsedRealtime())
                 pendingConnections[device.deviceId] = pending
                 publishState(Stage.PERMISSION, usb = state.value.usb.copy(vendorId = device.vendorId,
                     productId = device.productId, permission = if (usbManager.hasPermission(device)) "Granted" else "Requesting AUSBC permission"))
@@ -412,6 +421,41 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     }
 
     override suspend fun focus(frame: PreviewFrame, x: Float, y: Float) = phone.focus(frame, x, y)
+
+    override suspend fun resumeUsbConnection() {
+        if (stopped || session == null) return
+        if (state.value.usb.permission == "Cancelled") return
+        val nowMillis = SystemClock.elapsedRealtime()
+        val pending = selectedDeviceId?.let(pendingConnections::get)
+        val permissionAge = pending?.let { (nowMillis - it.requestedAtElapsedMillis).coerceAtLeast(0L) }
+        val connectionAge = if (connectionStartedNanos == 0L) 0L
+            else ((SystemClock.elapsedRealtimeNanos() - connectionStartedNanos).coerceAtLeast(0L) / 1_000_000L)
+        if (!UsbResumePolicy.shouldRetry(cameraPresent = camera != null, cameraOpened = opened,
+                firstFrameReceived = streamReadiness?.firstFrame != null, connectionAgeMillis = connectionAge,
+                permissionAgeMillis = permissionAge)) return
+
+        pending?.let {
+            pendingConnections.remove(it.deviceId, it)
+            callbackDeduplicator.permissionResolved(it.deviceId)
+        }
+        if (camera != null || activeDeviceId != null) {
+            generation.incrementAndGet()
+            camera?.closeCamera()
+            camera = null
+            activeDeviceId = null
+            opened = false
+            latestThermal = null
+            streamReadiness = null
+            callbackGate.invalidate()
+            firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+            firstFrameTimeout = null
+            openTimeout?.let(connectionHandler::removeCallbacks)
+            openTimeout = null
+            selectedDeviceId?.let(callbackDeduplicator::clear)
+            publishState(Stage.DISCONNECTED, capabilities = state.value.capabilities.copy(thermalLive = false))
+        }
+        discoverAndRequestDevice()
+    }
 
     override suspend fun stopPhoneCamera() {
         phonePreviewTimeout?.let(connectionHandler::removeCallbacks)

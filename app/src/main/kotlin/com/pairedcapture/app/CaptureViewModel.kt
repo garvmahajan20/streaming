@@ -241,6 +241,9 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 active.startPhoneCamera(session)
             } else if (!foreground) active.stopPhoneCamera()
         }
+        if (foreground) (active as? UsbForegroundSession)?.let { usb ->
+            viewModelScope.launch { usb.resumeUsbConnection() }
+        }
     }
 
     fun capture(study: StudyMetadata) {
@@ -362,10 +365,11 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             if (source === attached && current.session == frame.session && attached.state.value.session == frame.session) {
                 monitor.decoded++
                 monitor.lastFrameInvalid = false
-                if (activeNotice?.source == feed && activeNotice?.code in setOf(
+                if ((activeNotice?.source == feed && activeNotice?.code in setOf(
                         Code.STREAM_STALLED, Code.STREAM_FIRST_FRAME_TIMEOUT, Code.FRAME_DECODE_FAILED, Code.FRAME_FORMAT_UNSUPPORTED
-                    )
-                ) activeNotice = null
+                    )) || (feed == Feed.THERMAL && activeNotice?.code in setOf(Code.USB_PERMISSION_PENDING, Code.USB_OPEN_FAILED))) {
+                    activeNotice = null
+                }
                 monitor.picture = Picture(frame, bitmap)
                 monitor.stallReported = false
                 window.add(frame)
@@ -393,6 +397,9 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         } else {
             current = state
         }
+        if (state.capabilities.thermalLive && activeNotice?.code in setOf(
+                Code.USB_PERMISSION_PENDING, Code.USB_OPEN_FAILED, Code.STREAM_FIRST_FRAME_TIMEOUT
+            )) activeNotice = null
         if (reset || state != previous) {
             if (reset || state.stage != previous.stage || state.session != previous.session) diagnostics.stage(state)
             publish()

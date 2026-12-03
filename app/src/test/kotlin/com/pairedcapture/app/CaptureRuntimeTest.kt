@@ -79,6 +79,19 @@ class CaptureRuntimeTest {
         assertEquals(first, ready.firstFrame)
     }
 
+    @Test fun usbForegroundRetryWaitsForDeadlinesAndDoesNotRestartAWorkingStream() {
+        assertFalse(UsbResumePolicy.shouldRetry(false, false, false, 0L, 2_000L))
+        assertTrue(UsbResumePolicy.shouldRetry(false, false, false, 0L,
+            UsbResumePolicy.PERMISSION_CALLBACK_TIMEOUT_MILLIS))
+        assertFalse(UsbResumePolicy.shouldRetry(true, false, false, 9_999L, null))
+        assertTrue(UsbResumePolicy.shouldRetry(true, false, false,
+            UsbResumePolicy.CAMERA_OPEN_TIMEOUT_MILLIS, null))
+        assertFalse(UsbResumePolicy.shouldRetry(true, true, false, 7_999L, null))
+        assertTrue(UsbResumePolicy.shouldRetry(true, true, false,
+            UsbResumePolicy.FIRST_FRAME_TIMEOUT_MILLIS, null))
+        assertFalse(UsbResumePolicy.shouldRetry(true, true, true, 120_000L, null))
+    }
+
     @Test fun cameraDeadlinesFailBoundedOperationsAndPreserveCallerCancellation() = runBlocking {
         val timeout = runCatching { withCameraDeadline(5L, "test initialization") { delay(100L); "late" } }.exceptionOrNull()
         assertTrue(timeout is CameraOperationTimeoutException)
