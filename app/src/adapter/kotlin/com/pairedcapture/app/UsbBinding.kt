@@ -1,207 +1,547 @@
 package com.pairedcapture.app
 
 import android.content.Context
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
+import com.jiangdg.ausbc.MultiCameraClient
+import com.jiangdg.ausbc.callback.ICameraStateCallBack
+import com.jiangdg.ausbc.callback.IDeviceConnectCallBack
+import com.jiangdg.ausbc.callback.IPreviewDataCallBack
+import com.jiangdg.ausbc.camera.CameraUVC
+import com.jiangdg.ausbc.camera.bean.CameraRequest
+import com.jiangdg.usb.USBMonitor
 import com.streaming.capture.api.*
-import com.streaming.flir.e8.E8SourceImpl
-import com.streaming.flir.e8.diagnostics.DiagnosticSource
-import com.streaming.flir.e8.diagnostics.DiagnosticStage
-import com.streaming.flir.e8.diagnostics.E8DiagnosticEvent
-import com.streaming.flir.e8.diagnostics.E8DiagnosticSink
-import com.streaming.flir.e8.diagnostics.InMemoryDiagnosticSink
-import com.streaming.flir.e8.protocol.E8Capabilities
-import com.streaming.flir.e8.protocol.E8ProtocolAdapter
-import com.streaming.flir.e8.protocol.FlirUsbProtocolRouter
-import com.streaming.flir.e8.protocol.ProtocolNegotiationResult
-import com.streaming.flir.e8.session.MonotonicClock
-import com.streaming.flir.e8.diagnostics.UsbDiscoveryReport
-import com.streaming.flir.e8.usb.UsbTransport
-import com.streaming.flir.e8.usb.UsbPermissionResult
-import com.streaming.flir.e8.usb.AndroidUsbTransport
-import com.streaming.flir.e8.usb.UsbConnection
-import com.streaming.flir.e8.usb.UsbDeviceInfo
-import com.streaming.flir.e8.usb.UsbInterfaceInfo
-import kotlinx.coroutines.Dispatchers
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.withContext
 
-internal fun createUsbSource(context: Context): E8Source {
-    val vendor = BuildConfig.FLIR_E8_VENDOR_ID.takeIf { it >= 0 }
-    val product = BuildConfig.FLIR_E8_PRODUCT_ID.takeIf { it >= 0 }
-    val protocol = FlirUsbProtocolRouter(vendor, product)
-    return UsbSource(context, protocol)
-}
+internal fun createUsbSource(context: Context): E8Source = AusbcE8Source(context)
+private const val UVC_FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
 
-/** Relays the adapter's observed state and diagnostics to the app's full capture model. */
-private class UsbSource(context: Context, protocol: E8ProtocolAdapter) : E8Source, SourceDiagnostics {
-    private val disconnected = E8State(SourceMode.USB, usb = UsbInfo(adapter = "FLIR E8 USB"))
-    private val status = MutableStateFlow(disconnected)
-    override val state = status.asStateFlow()
-    private val diagnosticEvents = MutableSharedFlow<DiagnosticEvent>(extraBufferCapacity = 64)
-    override val events = diagnosticEvents.asSharedFlow()
-    private val retired = LinkedHashSet<String>()
-    @Volatile private var captureFailure: DiagnosticEvent? = null
-
-    @Volatile private var permissionRequestFailed = false
-    private val transport = AndroidUsbTransport(context)
-    private val adapter = E8SourceImpl(
-        usbTransport = object : UsbTransport by transport {
-            override fun enumerateDevices(): List<UsbDeviceInfo> {
-                val devices = transport.enumerateDevices()
-                val inventory = devices.map(UsbDiscoveryReport::describeDevice)
-                status.update { it.copy(usb = it.usb.copy(inventory = inventory)) }
-                return devices
-            }
-
-            override fun openDevice(device: UsbDeviceInfo): UsbConnection? {
-                status.update { it.copy(stage = Stage.OPEN, usb = it.usb.copy(
-                    vendorId = device.vendorId, productId = device.productId, permission = "Granted"
-                )) }
-                return transport.openDevice(device)
-            }
-
-            override suspend fun requestPermission(device: UsbDeviceInfo): UsbPermissionResult {
-                val result = transport.requestPermission(device)
-                permissionRequestFailed = result is UsbPermissionResult.Error
-                return result
-            }
-        },
-        protocolAdapter = object : E8ProtocolAdapter by protocol {
-            override suspend fun negotiateCapabilities(
-                connection: UsbConnection,
-                claimedInterface: UsbInterfaceInfo
-            ): ProtocolNegotiationResult {
-                status.update { it.copy(stage = Stage.NEGOTIATION) }
-                val result = protocol.negotiateCapabilities(connection, claimedInterface)
-                if (result is ProtocolNegotiationResult.Supported) {
-                    status.update { it.copy(stage = Stage.START, capabilities = result.capabilities.model()) }
+/** AUSBC is the sole USB owner: it handles discovery, permission, UVC negotiation and native streaming. */
+private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, PhoneCameraSession, SourceShutdown,
+    DiagnosticPreflight, CapturePairCurrentness {
+    private val appContext = context.applicationContext
+    private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val configuredVendor = BuildConfig.FLIR_E8_VENDOR_ID
+    private val configuredProduct = BuildConfig.FLIR_E8_PRODUCT_ID
+    private data class PendingConnection(val session: String, val generation: Long, val deviceId: Int)
+    private val pendingConnections = java.util.concurrent.ConcurrentHashMap<Int, PendingConnection>()
+    private val callbackDeduplicator = UsbCallbackDeduplicator()
+    private val connectionHandler = Handler(Looper.getMainLooper())
+    private var scheduledSelection: Runnable? = null
+    @Volatile private var firstFrameTimeout: Runnable? = null
+    @Volatile private var candidateInventory: List<String> = emptyList()
+    private val lastPhoneAnalysisFailure = AtomicLong(0L)
+    private val phone = PhoneCameraRgbSource(appContext) { error ->
+        val now = SystemClock.elapsedRealtime()
+        val previous = lastPhoneAnalysisFailure.get()
+        if (now - previous >= 5_000 && lastPhoneAnalysisFailure.compareAndSet(previous, now)) {
+            emit(Stage.STREAMING, Code.FRAME_FORMAT_UNSUPPORTED,
+                "CameraX analysis frame rejected: ${error.message ?: error.javaClass.simpleName}", Feed.VISIBLE)
+        }
+    }
+    private val mutableState = MutableStateFlow(E8State(SourceMode.USB, usb = UsbInfo(adapter = "AUSBC / libuvc")))
+    override val state = mutableState.asStateFlow()
+    private val diagnostics = MutableSharedFlow<DiagnosticEvent>(extraBufferCapacity = 32)
+    override val events = diagnostics.asSharedFlow()
+    private val thermalFrames = MutableSharedFlow<PreviewFrame>(extraBufferCapacity = 4)
+    private val visibleFrames = phone.frames.onEach { frame ->
+        val currentState = state.value
+        if (frame.session == session && !stopped && !currentState.capabilities.visibleLive) {
+            val capabilities = currentState.capabilities.copy(visibleLive = true,
+                observedModes = currentState.capabilities.observedModes + "Android rear CameraX live preview")
+            val stage = if (capabilities.thermalLive) Stage.STREAMING else currentState.stage
+            publishState(stage, capabilities = capabilities)
+        }
+    }
+    override val thermalPreview = thermalFrames.asSharedFlow()
+    override val visiblePreview = visibleFrames
+    private val generation = AtomicLong(0L)
+    private val callbackGate = UvcCallbackGate()
+    private val sequence = AtomicLong(0L)
+    @Volatile private var session: String? = null
+    @Volatile private var latestThermal: PreviewFrame? = null
+    @Volatile private var activeDeviceId: Int? = null
+    @Volatile private var selectedDeviceId: Int? = null
+    @Volatile private var camera: MultiCameraClient.ICamera? = null
+    @Volatile private var opened = false
+    @Volatile private var stopped = false
+    @Volatile private var thermalProvenanceReported = false
+    @Volatile private var connectionStartedNanos: Long = 0L
+    @Volatile private var streamReadiness: UvcStreamReadiness? = null
+    private fun createCameraStateCallback(
+        expectedCamera: MultiCameraClient.ICamera,
+        expectedDeviceId: Int,
+        callbackSession: String,
+        callbackGeneration: Long
+    ) = object : ICameraStateCallBack {
+        override fun onCameraState(self: MultiCameraClient.ICamera, code: ICameraStateCallBack.State, msg: String?) {
+            if (self !== expectedCamera || camera !== expectedCamera || stopped ||
+                session != callbackSession || generation.get() != callbackGeneration || activeDeviceId != expectedDeviceId) return
+            when (code) {
+                ICameraStateCallBack.State.OPENED -> {
+                    opened = true
+                    callbackGate.opened(callbackSession, callbackGeneration)
+                    val sizes = self.getAllPreviewSizes().map { "UVC supported size ${it.width}x${it.height}" }
+                    publishState(Stage.OPEN, capabilities = state.value.capabilities.copy(thermalLive = false,
+                        observedModes = listOf("UVC opened; awaiting valid NV21 callback; requested 640x480 MJPEG") + sizes))
+                    firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                    val timeout = Runnable {
+                        if (camera === expectedCamera && session == callbackSession && generation.get() == callbackGeneration &&
+                            streamReadiness?.firstFrame == null) {
+                            emit(Stage.START, Code.STREAM_FIRST_FRAME_TIMEOUT,
+                                "AUSBC opened but no valid NV21 frame arrived within ${UVC_FIRST_FRAME_TIMEOUT_MILLIS} ms")
+                        }
+                    }
+                    firstFrameTimeout = timeout
+                    connectionHandler.postDelayed(timeout, UVC_FIRST_FRAME_TIMEOUT_MILLIS)
                 }
-                return result
+                ICameraStateCallBack.State.CLOSED -> {
+                    opened = false
+                    callbackDeduplicator.finishConnection(expectedDeviceId)
+                    firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                    firstFrameTimeout = null
+                    callbackGate.stopped(callbackSession, callbackGeneration)
+                    publishState(Stage.DISCONNECTED, capabilities = state.value.capabilities.copy(thermalLive = false))
+                }
+                ICameraStateCallBack.State.ERROR -> {
+                    opened = false
+                    callbackDeduplicator.finishConnection(expectedDeviceId)
+                    firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                    firstFrameTimeout = null
+                    callbackGate.stopped(callbackSession, callbackGeneration)
+                    emit(Stage.START, Code.STREAM_START_FAILED, msg ?: "AUSBC camera open failed")
+                }
             }
-        },
-        diagnosticSink = object : E8DiagnosticSink {
-            private val stored = InMemoryDiagnosticSink()
-            override val events = stored.events
-            override fun emit(event: E8DiagnosticEvent) {
-                stored.emit(event)
-                translate(event)
+        }
+    }
+    private val deviceCallback = object : IDeviceConnectCallBack {
+        override fun onAttachDev(device: UsbDevice?) {
+            if (device == null || stopped) return
+            scheduleDeviceSelection()
+        }
+        override fun onDetachDec(device: UsbDevice?) {
+            val id = device?.deviceId ?: return
+            callbackDeduplicator.clear(id)
+            pendingConnections.remove(id)
+            if (selectedDeviceId == id) selectedDeviceId = null
+            if (id == activeDeviceId) {
+                val oldCamera = camera
+                generation.incrementAndGet()
+                camera = null
+                activeDeviceId = null
+                opened = false
+                firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                firstFrameTimeout = null
+                callbackGate.invalidate()
+                streamReadiness = null
+                latestThermal = null
+                oldCamera?.closeCamera()
+                emit(Stage.DISCONNECTED, Code.USB_DISCONNECTED, "UVC device detached")
+                publishState(Stage.DISCONNECTED, capabilities = state.value.capabilities.copy(thermalLive = false),
+                    usb = state.value.usb.copy(selectedDeviceId = selectedDeviceId, permission = "Unknown"))
             }
-        },
-        clock = MonotonicClock { SystemClock.elapsedRealtimeNanos() }
-    )
-    private val phoneRgb = PhoneCameraRgbSource(context)
-    override val thermalPreview = adapter.thermalPreview.filter(::currentFrame)
-    override val visiblePreview = phoneRgb.frames.filter(::currentFrame)
-
-    override suspend fun connect() {
-        permissionRequestFailed = false
-        status.value = disconnected.copy(stage = Stage.ENUMERATION)
-        val sessionId = status.value.session ?: "usb-${System.nanoTime()}"
-        phoneRgb.start(sessionId)
-        withContext(Dispatchers.IO) { adapter.connect() }
-        if (adapter.state.value is E8State.Error) {
-            phoneRgb.stop()
-            retire()
+            if (!stopped && session != null) scheduleDeviceSelection(500L)
+        }
+        override fun onConnectDev(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+            val selected = device?.takeIf(::isVideoDevice) ?: return
+            val pending = pendingConnections.remove(selected.deviceId) ?: return
+            callbackDeduplicator.permissionResolved(selected.deviceId)
+            if (pending.session != session || pending.generation != generation.get() ||
+                selected.deviceId != selectedDeviceId || selected.deviceId != pending.deviceId) return
+            if (camera != null || !callbackDeduplicator.beginConnection(selected.deviceId)) return
+            try {
+                callbackGate.begin(pending.session, pending.generation)
+                val instance = CameraUVC(appContext, selected)
+                activeDeviceId = selected.deviceId
+                camera = instance
+                connectionStartedNanos = SystemClock.elapsedRealtimeNanos()
+                streamReadiness = UvcStreamReadiness(connectionStartedNanos)
+                instance.setUsbControlBlock(ctrlBlock)
+                instance.setCameraStateCallBack(createCameraStateCallback(instance, selected.deviceId,
+                    pending.session, pending.generation))
+                instance.addPreviewDataCallBack(createThermalCallback(instance, selected.deviceId,
+                    pending.generation, pending.session, checkNotNull(streamReadiness)))
+                publishState(Stage.NEGOTIATION, usb = state.value.usb.copy(
+                    vendorId = selected.vendorId, productId = selected.productId, permission = "Granted",
+                    interfaces = (0 until selected.interfaceCount).map { index ->
+                        val usbInterface = selected.getInterface(index)
+                        "#${usbInterface.id}; class ${usbInterface.interfaceClass}; subclass ${usbInterface.interfaceSubclass}"
+                    }
+                ))
+                // AUSBC/libuvc owns interface claim, negotiation and native stream lifecycle.
+                instance.openCamera(null, CameraRequest.Builder().setPreviewWidth(640).setPreviewHeight(480)
+                    .setPreviewFormat(CameraRequest.PreviewFormat.FORMAT_MJPEG)
+                    .setRawPreviewData(true).setAudioSource(CameraRequest.AudioSource.NONE).create())
+            } catch (error: Exception) {
+                callbackDeduplicator.finishConnection(selected.deviceId)
+                activeDeviceId = null
+                camera = null
+                emit(Stage.NEGOTIATION, Code.STREAM_START_FAILED, "${error.javaClass.simpleName}: ${error.message ?: "AUSBC open failed"}")
+            }
+        }
+        override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+            if (device?.deviceId != null) onDetachDec(device)
+        }
+        override fun onCancelDev(device: UsbDevice?) {
+            val id = device?.deviceId ?: return
+            val pending = pendingConnections.remove(id)
+            callbackDeduplicator.permissionResolved(id)
+            if (pending != null && pending.session == session && pending.generation == generation.get()) {
+                emit(Stage.PERMISSION, Code.USB_PERMISSION_DENIED, "AUSBC USB permission request was cancelled")
+            }
+        }
+    }
+    private val client: MultiCameraClient = MultiCameraClient(appContext, deviceCallback)
+    private fun createThermalCallback(
+        expectedCamera: MultiCameraClient.ICamera,
+        expectedDeviceId: Int,
+        callbackGeneration: Long,
+        callbackSession: String,
+        readiness: UvcStreamReadiness
+    ): IPreviewDataCallBack = object : IPreviewDataCallBack {
+        override fun onPreviewData(data: ByteArray?, width: Int, height: Int, format: IPreviewDataCallBack.DataFormat) {
+            if (stopped || camera !== expectedCamera || activeDeviceId != expectedDeviceId ||
+                !callbackGate.accepts(callbackSession, callbackGeneration) || session != callbackSession ||
+                generation.get() != callbackGeneration) return
+            val encoding = if (format == IPreviewDataCallBack.DataFormat.NV21) "NV21" else format.name
+            val arrivalNanos = SystemClock.elapsedRealtimeNanos()
+            val isFirstFrame = readiness.firstFrame == null
+            val metadata = readiness.accept(encoding, width, height, data, arrivalNanos)
+            if (metadata == null) {
+                emit(Stage.STREAMING, Code.FRAME_FORMAT_UNSUPPORTED,
+                    "Rejected AUSBC callback format=$format dimensions=${width}x$height bytes=${data?.size ?: 0}")
+                return
+            }
+            val firstFrame = checkNotNull(readiness.firstFrame)
+            firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+            firstFrameTimeout = null
+            val frame = PreviewFrame(OwnedBytes(checkNotNull(data)), Feed.THERMAL,
+                ImageFormat(metadata.encoding, metadata.width, metadata.height, 0),
+                FrameTiming(metadata.arrivalNanos, ANDROID_ARRIVAL_CLOCK), callbackSession,
+                sequence.incrementAndGet(), PhysicalSourceId.FLIR_E8_THERMAL_UVC, callbackGeneration,
+                AcquisitionType.UVC_CALLBACK_PAYLOAD)
+            val prior = state.value.capabilities
+            publishState(Stage.STREAMING, capabilities = prior.copy(thermalLive = true,
+                observedModes = listOf("Requested UVC 640x480 MJPEG; callback actual ${metadata.encoding} " +
+                    "${metadata.width}x${metadata.height}; firstFrameAfterNanos=${firstFrame.delayNanos}") +
+                    prior.observedModes.filterNot { it.startsWith("Requested UVC") || it.startsWith("UVC callback actual") }))
+            if (isFirstFrame) emit(Stage.STREAMING, Code.UVC_FIRST_FRAME,
+                "First valid UVC callback: ${metadata.encoding} ${metadata.width}x${metadata.height}, " +
+                    "${metadata.byteCount} bytes after ${metadata.delayNanos} ns")
+            if (!thermalProvenanceReported) {
+                thermalProvenanceReported = true
+                emit(Stage.STREAMING, Code.THERMAL_RENDERED_ONLY,
+                    "AUSBC delivered decoded NV21 UVC callback bytes; radiometric samples and calibrated temperatures are not established")
+            }
+            latestThermal = frame
+            thermalFrames.tryEmit(frame)
         }
     }
 
-    override suspend fun disconnect() {
-        retire()
-        phoneRgb.stop()
-        withContext(Dispatchers.IO) { adapter.disconnect() }
-        status.value = disconnected
+    override suspend fun connect() {
+        stopped = false
+        val activeSession = "capture-${UUID.randomUUID()}"
+        session = activeSession
+        val activeGeneration = generation.incrementAndGet()
+        connectionStartedNanos = SystemClock.elapsedRealtimeNanos()
+        callbackGate.begin(activeSession, activeGeneration)
+        latestThermal = null
+        streamReadiness = null
+        thermalProvenanceReported = false
+        opened = false
+        mutableState.value = E8State(SourceMode.USB, Stage.ENUMERATION, activeSession,
+            Capabilities(pairedStill = false), state.value.usb.copy(adapter = "AUSBC / libuvc"))
+        if (!appContext.packageManager.hasSystemFeature("android.hardware.usb.host")) {
+            emit(Stage.ENUMERATION, Code.USB_HOST_UNAVAILABLE, "This Android device does not declare USB host support")
+        }
+        client.register()
+        val devices = runCatching { enumerateDevices() }.getOrDefault(emptyList())
+        updateInventory(devices)
+        if (devices.isEmpty()) emit(Stage.ENUMERATION, Code.USB_NO_DEVICE, "Android detected no USB devices")
+        else scheduleDeviceSelection(0L)
+        if (phone.hasCameraPermission()) startPhoneCamera(activeSession)
+        else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source")
+    }
+
+    private fun enumerateDevices(): List<UsbDevice> = (client.getDeviceList().orEmpty() + usbManager.deviceList.values)
+        .distinctBy { it.deviceId }
+
+    private fun updateInventory(devices: List<UsbDevice>) {
+        val candidates = devices.map { device ->
+            "deviceId=${device.deviceId} VID=0x%04X PID=0x%04X UVC=%s".format(
+                device.vendorId, device.productId, if (isVideoDevice(device)) "yes" else "no")
+        }
+        candidateInventory = candidates
+        val selected = selectedDeviceId?.let { id -> devices.firstOrNull { it.deviceId == id } }
+        publishState(state.value.stage, usb = state.value.usb.copy(inventory = candidates,
+            selectedDeviceId = selectedDeviceId, vendorId = selected?.vendorId ?: state.value.usb.vendorId,
+            productId = selected?.productId ?: state.value.usb.productId))
+    }
+
+    private fun scheduleDeviceSelection(delayMillis: Long = 250L) {
+        if (stopped || session == null) return
+        scheduledSelection?.let(connectionHandler::removeCallbacks)
+        val task = Runnable { if (!stopped) discoverAndRequestDevice() }
+        scheduledSelection = task
+        connectionHandler.postDelayed(task, delayMillis)
+    }
+
+    private fun discoverAndRequestDevice() {
+        val devices = runCatching { enumerateDevices() }.getOrElse { error ->
+            emit(Stage.ENUMERATION, Code.USB_DEVICE_UNRECOGNIZED,
+                "USB enumeration failed: ${error.message ?: error.javaClass.simpleName}")
+            return
+        }
+        updateInventory(devices)
+        val candidates = devices.map { UvcDeviceCandidate(it.deviceId, it.vendorId, it.productId, isVideoDevice(it)) }
+        when (val selection = UvcDeviceSelector.select(candidates, configuredVendor, configuredProduct)) {
+            is UvcSelection.Selected -> {
+                val device = devices.first { it.deviceId == selection.candidate.deviceId }
+                if (selectedDeviceId != null && selectedDeviceId != device.deviceId) clearPendingPermissions()
+                selectedDeviceId = device.deviceId
+                publishState(state.value.stage, usb = state.value.usb.copy(selectedDeviceId = device.deviceId,
+                    vendorId = device.vendorId, productId = device.productId))
+                if (camera?.let { activeDeviceId == device.deviceId } == true ||
+                    !callbackDeduplicator.beginPermission(device.deviceId)) return
+                val activeSession = session ?: run { callbackDeduplicator.clear(device.deviceId); return }
+                val activeGeneration = generation.get()
+                val pending = PendingConnection(activeSession, activeGeneration, device.deviceId)
+                pendingConnections[device.deviceId] = pending
+                publishState(Stage.PERMISSION, usb = state.value.usb.copy(vendorId = device.vendorId,
+                    productId = device.productId, permission = if (usbManager.hasPermission(device)) "Granted" else "Requesting AUSBC permission"))
+                try {
+                    client.requestPermission(device)
+                } catch (error: Exception) {
+                    pendingConnections.remove(device.deviceId, pending)
+                    callbackDeduplicator.clear(device.deviceId)
+                    emit(Stage.PERMISSION, Code.USB_PERMISSION_REQUEST_FAILED,
+                        "AUSBC permission request failed: ${error.message ?: error.javaClass.simpleName}")
+                }
+            }
+            is UvcSelection.Ambiguous -> {
+                clearPendingPermissions()
+                selectedDeviceId = null
+                publishState(Stage.ENUMERATION, usb = state.value.usb.copy(selectedDeviceId = null, permission = "Not requested"))
+                emit(Stage.ENUMERATION, Code.USB_DEVICE_AMBIGUOUS,
+                    "Multiple UVC devices match selection rules; refusing automatic selection: " +
+                        selection.candidates.joinToString { it.diagnosticLabel() })
+            }
+            is UvcSelection.Missing -> {
+                clearPendingPermissions()
+                selectedDeviceId = null
+                publishState(Stage.ENUMERATION, usb = state.value.usb.copy(selectedDeviceId = null, permission = "Not requested"))
+                val hasUsbDevices = devices.isNotEmpty()
+                emit(Stage.ENUMERATION, if (hasUsbDevices) Code.USB_DEVICE_UNRECOGNIZED else Code.USB_NO_DEVICE,
+                    "${selection.reason}; candidates=${candidateInventory.joinToString()}")
+            }
+        }
+    }
+
+    private fun clearPendingPermissions() {
+        pendingConnections.keys.toList().forEach { id ->
+            pendingConnections.remove(id)
+            callbackDeduplicator.clear(id)
+        }
+    }
+
+    override suspend fun startPhoneCamera(sessionId: String) {
+        if (sessionId != session) return
+        try {
+            phone.start(sessionId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecurityException) {
+            emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, e.message ?: "CAMERA permission is required")
+        } catch (e: Exception) {
+            emit(Stage.START, Code.PHONE_CAMERA_START_FAILED, "${e.javaClass.simpleName}: ${e.message ?: "CameraX failed"}")
+        }
+    }
+
+    override suspend fun stopPhoneCamera() {
+        phone.stop()
+        publishState(state.value.stage, capabilities = state.value.capabilities.copy(visibleLive = false))
+    }
+
+    override suspend fun runDiagnosticPreflight(): List<PreflightCheck> {
+        val checks = mutableListOf<PreflightCheck>()
+        val activeSession = session
+        val activeGeneration = generation.get()
+        suspend fun recordCheck(name: String, action: suspend () -> String) {
+            checks += runPreflightCheck(name, action)
+        }
+        recordCheck("usbHostSupport") {
+            check(appContext.packageManager.hasSystemFeature("android.hardware.usb.host")) { "USB host feature is unavailable" }
+            "USB host feature is present"
+        }
+        var selected: UsbDevice? = null
+        recordCheck("usbDeviceSelection") {
+            val devices = enumerateDevices()
+            val choice = UvcDeviceSelector.select(devices.map {
+                UvcDeviceCandidate(it.deviceId, it.vendorId, it.productId, isVideoDevice(it))
+            }, configuredVendor, configuredProduct)
+            selected = (choice as? UvcSelection.Selected)?.candidate?.let { candidate -> devices.first { it.deviceId == candidate.deviceId } }
+            checkNotNull(selected) {
+                when (choice) {
+                    is UvcSelection.Ambiguous -> "Ambiguous UVC candidates: ${choice.candidates.joinToString { it.diagnosticLabel() }}"
+                    is UvcSelection.Missing -> choice.reason
+                    is UvcSelection.Selected -> "Selected USB device disappeared"
+                }
+            }
+            check(selected?.deviceId == selectedDeviceId) { "Selected ID ${selectedDeviceId ?: "none"} differs from current UVC selection" }
+            "Candidates=${candidateInventory.joinToString()}; selected=${selected!!.deviceId}; " +
+                "VID=0x%04X PID=0x%04X".format(selected!!.vendorId, selected!!.productId)
+        }
+        recordCheck("usbPermission") {
+            val device = checkNotNull(selected) { "No unambiguous UVC device selected" }
+            check(usbManager.hasPermission(device)) { "USB permission is not granted for deviceId=${device.deviceId}" }
+            "USB permission granted for deviceId=${device.deviceId}"
+        }
+        var validThermal: PreviewFrame? = null
+        recordCheck("uvcFrameArrival") {
+            check(activeSession != null) { "No active application session" }
+            check(activeSession == session && activeGeneration == generation.get()) { "UVC generation changed during preflight" }
+            val latest = latestThermal?.takeIf { frame ->
+                frame.session == activeSession && frame.sourceGeneration == activeGeneration &&
+                    frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())?.let { it <= 600_000_000L } == true
+            }
+            val frame = latest ?: withTimeout(10_000) {
+                thermalFrames.first { candidate ->
+                    candidate.session == activeSession && candidate.sourceGeneration == activeGeneration &&
+                        candidate.timing.ageAt(SystemClock.elapsedRealtimeNanos())?.let { it <= 600_000_000L } == true
+                }
+            }
+            check(frame.sourceIdentity == PhysicalSourceId.FLIR_E8_THERMAL_UVC &&
+                frame.acquisitionType == AcquisitionType.UVC_CALLBACK_PAYLOAD && frame.format.encoding == "NV21") {
+                "UVC callback source identity, acquisition type or NV21 format is invalid"
+            }
+            validThermal = frame
+            "${frame.format.encoding} ${frame.format.width}x${frame.format.height}, ${frame.pixels.size} bytes, " +
+                "sequence=${frame.sequence}, age=${frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())} ns, " +
+                "generation=${frame.sourceGeneration}; ${state.value.capabilities.observedModes.firstOrNull { it.startsWith("Requested UVC") } ?: "negotiated mode unknown"}"
+        }
+        val phonePermission = runPreflightCheck("cameraPermission") {
+            check(phone.hasCameraPermission()) { "Android CAMERA permission is not granted" }
+            "Android CAMERA permission granted"
+        }.also(checks::add)
+        var visiblePreview: PreviewFrame? = null
+        if (phonePermission.passed) {
+            recordCheck("cameraXRearPreview") {
+                check(activeSession != null && activeSession == session) { "Application session changed" }
+                phone.start(activeSession!!)
+                val frame = withTimeout(10_000) {
+                    phone.frames.first { candidate -> phone.isCurrent(candidate) && candidate.session == activeSession }
+                }
+                check(frame.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB &&
+                    frame.acquisitionType == AcquisitionType.CAMERAX_PREVIEW_FRAME) { "Rear CameraX preview provenance is invalid" }
+                visiblePreview = frame
+                "Rear CameraX preview ${frame.format.encoding} ${frame.format.width}x${frame.format.height}, " +
+                    "sequence=${frame.sequence}, rotation=${frame.format.orientationDegrees}°, " +
+                    "generation=${frame.sourceGeneration}, age=${frame.timing.ageAt(SystemClock.elapsedRealtimeNanos())} ns"
+            }
+        } else checks += PreflightCheck("cameraXRearPreview", false, "Not run: CAMERA permission check failed")
+
+        if (selected != null && usbManager.hasPermission(selected) && validThermal != null && visiblePreview != null) {
+            recordCheck("disposablePairedAcquisition") {
+                val pair = withTimeout(10_000) { capturePair() }
+                val validated = PairedCaptureValidation.validate(pair, checkNotNull(activeSession), SourceMode.USB,
+                    SystemClock.elapsedRealtimeNanos())
+                check(session == activeSession && generation.get() == activeGeneration) { "Source generation changed during paired acquisition" }
+                "Genuine originals acquired then discarded; request=${validated.captureRequestId}; " +
+                    "thermal=${validated.thermal.format.encoding} ${validated.thermal.format.width}x${validated.thermal.format.height} " +
+                    "age=${validated.thermalAgeNanos} ns; visible=${validated.visible.format.encoding} " +
+                    "${validated.visible.format.width}x${validated.visible.format.height} age=${validated.visibleAgeNanos} ns; " +
+                    "arrivalOffset=${validated.differenceNanos} ns; hardware synchronized=false"
+            }
+        } else checks += PreflightCheck("disposablePairedAcquisition", false,
+            "Not run: a valid UVC frame and rear CameraX preview are both required")
+        return checks
     }
 
     override suspend fun capturePair(): CapturePair {
-        captureFailure = null
-        return try {
-            withContext(Dispatchers.IO) { adapter.capturePair() }
-        } catch (e: IllegalStateException) {
-            val event = captureFailure ?: DiagnosticEvent(Stage.CAPTURE, Code.PAIR_UNAVAILABLE,
-                state.value.session, null, e.message ?: "Adapter did not provide a paired still")
-            throw CaptureException(event, e)
-        }
+        val activeSession = session ?: throw captureError(Code.SESSION_CHANGED, "No active application session")
+        val activeCamera = camera ?: throw captureError(Code.PAIR_UNAVAILABLE, "UVC camera is not connected")
+        if (!opened || !state.value.capabilities.thermalLive || !activeCamera.isCameraOpened())
+            throw captureError(Code.PAIR_UNAVAILABLE, "UVC stream has not delivered a valid thermal callback frame")
+        if (latestThermal == null) throw captureError(Code.PAIR_UNAVAILABLE, "No UVC thermal callback frame is available")
+        val requestId = UUID.randomUUID().toString()
+        val visible = try { phone.captureStillFrame(activeSession) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.PHONE_STILL_CAPTURE_FAILED,
+            activeSession, null, "CameraX still capture failed: ${e.message ?: e.javaClass.simpleName}"), e) }
+        val thermal = latestThermal ?: throw captureError(Code.PAIR_UNAVAILABLE, "No UVC thermal callback frame is available")
+        if (session != activeSession || visible.session != activeSession || thermal.session != activeSession ||
+            thermal.sourceGeneration != generation.get() || !phone.isCurrent(visible))
+            throw captureError(Code.SESSION_CHANGED, "A source generation ended during capture")
+        val capturedAt = SystemClock.elapsedRealtimeNanos()
+        val thermalAge = thermal.timing.ageAt(capturedAt) ?: throw captureError(Code.PAIR_UNAVAILABLE, "UVC frame clock is invalid")
+        val visibleAge = visible.timing.ageAt(capturedAt) ?: throw captureError(Code.PAIR_UNAVAILABLE, "CameraX still clock is invalid")
+        if (thermalAge > 600_000_000L || visibleAge > 600_000_000L)
+            throw captureError(Code.PAIR_UNAVAILABLE, "A source image is older than 600 ms")
+        val offset = kotlin.math.abs(thermalAge - visibleAge)
+        if (offset > 100_000_000L) throw captureError(Code.PAIR_TOO_FAR_APART, "Frame arrival times differ by ${offset / 1_000_000} ms")
+        return CapturePair(thermal.original("AUSBC decoded UVC callback - NV21"),
+            visible.original("CameraX ImageCapture - JPEG", AcquisitionType.CAMERAX_STILL), activeSession,
+            java.time.Instant.now(), PairMethod.NEAREST_FRESH, offset, thermalAge, visibleAge,
+            captureRequestId = requestId)
     }
 
-    private fun currentFrame(frame: PreviewFrame): Boolean = synchronized(retired) {
-        val current = status.value
-        if (adapter.state.value != E8State.Streaming || frame.session in retired ||
-            current.session?.let { it != frame.session } == true
-        ) return@synchronized false
-        status.update { it.copy(stage = Stage.STREAMING, session = frame.session) }
-        true
+    override fun isCapturePairCurrent(pair: CapturePair): Boolean =
+        session == pair.session && pair.thermal.sessionId == pair.session && pair.visible.sessionId == pair.session &&
+            pair.thermal.sourceGeneration == generation.get() && phone.isCurrent(pair.visible)
+
+    override suspend fun disconnect() {
+        stopped = true
+        generation.incrementAndGet()
+        callbackGate.invalidate()
+        session = null
+        latestThermal = null
+        streamReadiness = null
+        connectionHandler.removeCallbacksAndMessages(null)
+        scheduledSelection = null
+        firstFrameTimeout = null
+        clearPendingPermissions()
+        callbackDeduplicator.clearAll()
+        selectedDeviceId = null
+        phone.stop()
+        camera?.closeCamera()
+        camera = null
+        activeDeviceId = null
+        opened = false
+        client.unRegister()
+        mutableState.value = E8State(SourceMode.USB, usb = state.value.usb.copy(permission = "Unknown", selectedDeviceId = null))
     }
 
-    private fun retire() = synchronized(retired) {
-        status.value.session?.let(retired::add)
-        if (retired.size > 64) retired.remove(retired.first())
-        status.update { it.copy(session = null, capabilities = Capabilities()) }
+    override fun shutdown() {
+        connectionHandler.removeCallbacksAndMessages(null)
+        phone.shutdown()
+        client.destroy()
     }
 
-    private fun translate(event: E8DiagnosticEvent) {
-        val stage = when (event.stage) {
-            DiagnosticStage.HOST_CHECK, DiagnosticStage.ENUMERATION, DiagnosticStage.DEVICE_INSPECTION -> Stage.ENUMERATION
-            DiagnosticStage.PERMISSION -> Stage.PERMISSION
-            DiagnosticStage.OPEN -> Stage.OPEN
-            DiagnosticStage.INTERFACE_CLAIM -> Stage.CLAIM
-            DiagnosticStage.CAPABILITY_NEGOTIATION -> Stage.NEGOTIATION
-            DiagnosticStage.STREAM_START -> Stage.START
-            DiagnosticStage.STREAM_READ, DiagnosticStage.FRAME_DECODE -> Stage.STREAMING
-            DiagnosticStage.PAIR_CAPTURE -> Stage.CAPTURE
-            DiagnosticStage.DISCONNECT, DiagnosticStage.SESSION -> Stage.DISCONNECTED
-        }
-        val code = if (event.code.name == "USB_PERMISSION_DENIED" && permissionRequestFailed)
-            Code.USB_PERMISSION_REQUEST_FAILED else Code.valueOf(event.code.name)
-        val source = when (event.source) {
-            DiagnosticSource.THERMAL_STREAM -> Feed.THERMAL
-            DiagnosticSource.VISIBLE_STREAM -> Feed.VISIBLE
-            else -> null
-        }
-        val cause = event.cause?.let { " · ${it.javaClass.simpleName} · ${it.message ?: "unknown result"}" }.orEmpty()
-        val diagnostic = DiagnosticEvent(stage, code, event.sessionId, event.elapsedMs * 1_000_000L, event.message + cause, source)
-        val translated = event.cause?.let { diagnostic.withTrace(it) } ?: diagnostic
-        synchronized(retired) {
-            if (event.sessionId in retired && code != Code.USB_DISCONNECTED && code != Code.SESSION_CHANGED) return
-            status.update { current ->
-                val usb = event.usbContext
-                val interfaces = usb?.interfaceId?.let {
-                    listOf("#$it · class ${usb.interfaceClass} · subclass ${usb.interfaceSubclass} · protocol ${usb.interfaceProtocol}")
-                } ?: current.usb.interfaces
-                val permission = when (code) {
-                    Code.USB_PERMISSION_PENDING -> "Pending"
-                    Code.USB_PERMISSION_DENIED -> "Denied"
-                    Code.USB_PERMISSION_REQUEST_FAILED -> "Unknown (request failed)"
-                    Code.USB_OPEN_FAILED, Code.USB_CLAIM_FAILED, Code.STREAM_MODE_UNAVAILABLE -> "Granted"
-                    else -> current.usb.permission
-                }
-                current.copy(
-                    stage = if (stage == Stage.CAPTURE) current.stage else stage,
-                    session = current.session ?: event.sessionId?.takeUnless { it in retired },
-                    usb = current.usb.copy(vendorId = usb?.vendorId ?: current.usb.vendorId,
-                        productId = usb?.productId ?: current.usb.productId, interfaces = interfaces,
-                        permission = permission)
-                )
-            }
-            if (stage == Stage.CAPTURE) captureFailure = translated
-            if (code in listOf(Code.SESSION_CHANGED, Code.USB_DISCONNECTED, Code.STREAM_STALLED,
-                    Code.STREAM_FIRST_FRAME_TIMEOUT, Code.FRAME_DECODE_FAILED, Code.FRAME_FORMAT_UNSUPPORTED)
-            ) retire()
-        }
-        diagnosticEvents.tryEmit(translated)
+    private fun isVideoDevice(device: UsbDevice): Boolean =
+        (0 until device.interfaceCount).any { device.getInterface(it).interfaceClass == 14 }
+
+    private fun publishState(stage: Stage, session: String? = this.session,
+        capabilities: Capabilities = state.value.capabilities, usb: UsbInfo = state.value.usb, permission: String? = usb.permission) {
+        mutableState.value = E8State(SourceMode.USB, stage, session, capabilities, usb.copy(permission = permission))
     }
 
-    private fun E8Capabilities.model() = Capabilities(
-        supportsThermalLive, supportsVisibleLive, supportsPairedStill,
-        buildList {
-            if (supportsThermalLive) add("Thermal live · ${thermalEncoding ?: "unknown"}")
-            if (supportsVisibleLive) add("Visible RGB live · ${visibleEncoding ?: "unknown"}")
-            if (supportsPairedStill) add("Device-associated paired still")
-            if (supportsRadiometricData) add("Radiometric data")
-        }
-    )
+    private fun emit(stage: Stage, code: Code, detail: String, feed: Feed = Feed.THERMAL) {
+        diagnostics.tryEmit(DiagnosticEvent(stage, code, session, null, detail, feed))
+    }
+
+    private fun captureError(code: Code, message: String) = CaptureException(
+        DiagnosticEvent(Stage.CAPTURE, code, session, null, message))
 }

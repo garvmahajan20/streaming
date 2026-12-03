@@ -19,7 +19,9 @@ import com.streaming.flir.e8.usb.UsbDeviceInfo
 import com.streaming.flir.e8.usb.UsbInterfaceInfo
 import com.streaming.flir.e8.usb.UsbPermissionResult
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -27,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,8 +199,9 @@ class E8SourceTest {
         )
         val source = E8SourceImpl(transport, adapter, ioDispatcher = dispatcher)
 
+        val frameResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
         source.connect()
-        val frame = source.thermalPreview.first()
+        val frame = frameResult.await()
         assertEquals("THERMAL", frame.source)
         assertEquals(E8State.Streaming, source.state.value)
         source.disconnect()
@@ -356,7 +360,7 @@ class E8SourceTest {
         val source = E8SourceImpl(transport, adapter, sink, ioDispatcher = dispatcher)
 
         source.connect()
-        advanceUntilIdle()
+        runCurrent()
         transport.emitDetach(sampleDevice)
         advanceUntilIdle()
 
@@ -422,9 +426,11 @@ class E8SourceTest {
         )
         val source = E8SourceImpl(transport, adapter, ioDispatcher = dispatcher)
 
+        val thermalResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
+        val visibleResult = async(start = CoroutineStart.UNDISPATCHED) { source.visiblePreview.first() }
         source.connect()
-        val t = source.thermalPreview.first()
-        val v = source.visiblePreview.first()
+        val t = thermalResult.await()
+        val v = visibleResult.await()
 
         assertEquals("THERMAL", t.source)
         assertEquals(320, t.format.width)
@@ -442,7 +448,7 @@ class E8SourceTest {
         val adapter = FakeProtocolAdapter(
             onRead = {
                 sessionCount++
-                if (sessionCount == 1) {
+                if (sessionCount == 2) {
                     gate.await()
                 }
                 ProtocolReadResult.Frame(
@@ -452,12 +458,18 @@ class E8SourceTest {
         )
         val source = E8SourceImpl(transport, adapter, ioDispatcher = dispatcher)
 
+        var frameResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
         source.connect()
-        val firstSessionFrame = source.thermalPreview.first()
+        val firstSessionFrame = frameResult.await()
+        frameResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
+        // The second read is held while disconnect tears down the first session.
+        testScheduler.runCurrent()
         source.disconnect()
+        frameResult.cancel()
+        frameResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
         source.connect()
         gate.complete(Unit)
-        val secondSessionFrame = source.thermalPreview.first()
+        val secondSessionFrame = frameResult.await()
 
         assertNotEquals(firstSessionFrame.sessionId, secondSessionFrame.sessionId)
         source.disconnect()
@@ -477,8 +489,9 @@ class E8SourceTest {
         val source = E8SourceImpl(transport, adapter, ioDispatcher = dispatcher)
 
         repeat(3) {
+            val frameResult = async(start = CoroutineStart.UNDISPATCHED) { source.thermalPreview.first() }
             source.connect()
-            source.thermalPreview.first()
+            frameResult.await()
             source.disconnect()
             assertEquals(E8State.Disconnected, source.state.value)
         }

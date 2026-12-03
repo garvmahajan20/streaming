@@ -36,9 +36,6 @@ kotlin {
 }
 dependencies {
     implementation(project(":capture-api"))
-    if (hasUsbAdapter) {
-        implementation(project(":flir-e8"))
-    }
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.material3)
     implementation(libs.activity.compose)
@@ -47,5 +44,8 @@ dependencies {
     implementation(libs.camerax.core)
     implementation(libs.camerax.camera2)
     implementation(libs.camerax.lifecycle)
+    implementation("com.github.ernestp.AndroidUSBCamera:libausbc:3.6.0")
+    implementation("com.github.ernestp.AndroidUSBCamera:libuvc:3.6.0")
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
 }

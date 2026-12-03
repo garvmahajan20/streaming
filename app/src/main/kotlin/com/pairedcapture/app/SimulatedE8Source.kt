@@ -141,7 +141,8 @@ internal class SimulatedE8Source(private val mode: SourceMode) : E8Source, Sourc
     }
 
     private fun PreviewFrame.fixtureOriginal(): OriginalImage =
-        original(if (feed == Feed.THERMAL) "Rendered thermal fixture" else "Visible RGB fixture")
+        original(if (feed == Feed.THERMAL) "Rendered thermal fixture" else "Visible RGB fixture", AcquisitionType.DISPLAY_DERIVATIVE)
+            .copy(sourceIdentity = PhysicalSourceId.UNKNOWN)
 
     private val replayFrames = mutableMapOf<Pair<Feed, Int>, OwnedBytes>()
     private fun render(feed: Feed, id: String, sequence: Long): PreviewFrame {
@@ -156,7 +157,8 @@ internal class SimulatedE8Source(private val mode: SourceMode) : E8Source, Sourc
         val fixtureTime = if (mode == SourceMode.REPLAY) (sequence - 1) * 110_000_000L +
             if (isThermal) 0L else 26_000_000L else null
         return PreviewFrame(image, feed, ImageFormat("PNG", width, height, if (isThermal) 0 else 90),
-            FrameTiming(previewTime, ARRIVAL_CLOCK, fixtureTime, fixtureTime?.let { "Synthetic fixture timeline (ns)" }, true), id, sequence)
+            FrameTiming(previewTime, ARRIVAL_CLOCK, fixtureTime, fixtureTime?.let { "Synthetic fixture timeline (ns)" }, true), id, sequence,
+            PhysicalSourceId.UNKNOWN, 0L, AcquisitionType.DISPLAY_DERIVATIVE)
     }
 
     private fun renderPng(feed: Feed, width: Int, height: Int, sequence: Long): OwnedBytes {

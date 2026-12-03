@@ -3,12 +3,13 @@ package com.pairedcapture.app
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.streaming.capture.api.*
 import java.io.File
-import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,7 +45,8 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private val diagnostics = Diagnostics()
     private val feeds = mapOf(Feed.THERMAL to Monitor(), Feed.VISIBLE to Monitor())
     private val window = PairWindow()
-    private var current: E8State = E8State(if (BuildConfig.DEBUG) SourceMode.SIMULATED else SourceMode.USB)
+    private val captureTransaction = PairedCaptureTransaction()
+    private var current: E8State = E8State(DEFAULT_SOURCE_MODE)
     private lateinit var source: E8Source
     private var sourceJobs: List<Job> = emptyList()
     private var busy: Job? = null
@@ -90,6 +92,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         sourceOrNull()?.let { active ->
             kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
                 kotlinx.coroutines.withTimeoutOrNull(3_000) { runCatching { active.disconnect() } }
+                (active as? SourceShutdown)?.shutdown()
             }
         }
     }
@@ -102,11 +105,12 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     fun changeMode(mode: SourceMode) {
         if (changing || mode == current.mode || !ready || (!BuildConfig.DEBUG && mode != SourceMode.USB)) return
         changing = true
-        busy?.cancel()
+        val pendingOperation = busy
+        pendingOperation?.cancel()
         publish()
         viewModelScope.launch {
             try {
-                busy?.join()
+                pendingOperation?.join()
                 sourceJobs.forEach(Job::cancel)
                 if (::source.isInitialized) source.disconnect()
                 currentFaults = SimulationFaults()
@@ -150,6 +154,42 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    fun runHardwarePreflight() {
+        if (!ready || changing || busy != null || !::source.isInitialized) return
+        val attached = source
+        val reportSession = current.session
+        busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val checks = (attached as? DiagnosticPreflight)?.runDiagnosticPreflight()?.toMutableList()
+                    ?: mutableListOf(PreflightCheck("hardwareSource", false, "Active source does not expose USB hardware preflight"))
+                checks += runPreflightCheck("storageWritable") {
+                    withContext(Dispatchers.IO) {
+                        store.preflightWritable()
+                        "CaptureStore directory accepts a synced temporary probe; probe removed; no Media entry created"
+                    }
+                }
+                if (attached === source && current.session == reportSession) {
+                    checks.forEach { diagnostics.recordPreflight(it, reportSession) }
+                }
+            } catch (e: CancellationException) {
+                if (attached === source && current.session == reportSession) {
+                    diagnostics.recordPreflight(PreflightCheck("preflightCancelled", false,
+                        "Preflight was cancelled before all checks finished", e.stackTrace.take(16).map { it.toString() }),
+                        reportSession)
+                }
+                throw e
+            } catch (e: Exception) {
+                val failure = runPreflightCheck("preflightExecution") { throw e }
+                if (attached === source) diagnostics.recordPreflight(failure, reportSession)
+            } finally {
+                busy = null
+                publish()
+            }
+        }
+        busy?.start()
+        publish()
+    }
+
     fun setFaults(faults: SimulationFaults) {
         (sourceOrNull() as? SimulatedE8Source)?.let {
             if (currentFaults.separateTiming != faults.separateTiming) window.clear()
@@ -157,6 +197,29 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             it.faults.value = faults
         }
         publish()
+    }
+
+    fun cameraPermissionGranted(granted: Boolean) {
+        val active = sourceOrNull() ?: return
+        if (!granted) {
+            record(DiagnosticEvent(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, current.session, null,
+                "Android rear camera permission was denied; USB diagnostics remain available."))
+            return
+        }
+        val session = current.session ?: return
+        if (active is PhoneCameraSession) viewModelScope.launch {
+            active.startPhoneCamera(session)
+        }
+    }
+
+    fun appForegrounded(foreground: Boolean) {
+        val active = sourceOrNull() as? PhoneCameraSession ?: return
+        val session = current.session ?: return
+        viewModelScope.launch {
+            if (foreground) {
+                active.startPhoneCamera(session)
+            } else if (!foreground) active.stopPhoneCamera()
+        }
     }
 
     fun capture(study: StudyMetadata) {
@@ -175,17 +238,14 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         activeNotice = null
         busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val candidate = if (mode == SourceMode.USB && !current.capabilities.pairedStill) {
-                    val thermal = checkNotNull(assessment.thermal)
-                    val visible = checkNotNull(assessment.visible)
-                    CapturePair(thermal.original("E8 thermal"), visible.original("E8 visible RGB"), session,
-                        java.time.Instant.now(), PairMethod.NEAREST_FRESH, assessment.offset,
-                        assessment.thermalAge, assessment.visibleAge)
-                } else source.capturePair()
-                val pair = validatePair(candidate, session)
-                lastPair = pair
-                val entry = store.save(pair, mode, study, failSecond) { requireSession(session) }
-                images = listOf(entry) + images
+                // Each concrete source owns acquisition; USB always combines an eligible UVC frame
+                // with a genuine CameraX ImageCapture still.
+                val entry = captureTransaction.execute(
+                    acquire = { source.capturePair() },
+                    validate = { candidate -> validatePair(candidate, session).also { lastPair = it } },
+                    commit = { pair -> store.save(pair, mode, study, failSecond) { requirePairCurrent(pair, session) } }
+                )
+                if (entry != null) images = listOf(entry) + images
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CaptureException) {
@@ -324,29 +384,20 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    private fun requirePairCurrent(pair: CapturePair, session: String) {
+        requireSession(session)
+        val guard = sourceOrNull() as? CapturePairCurrentness
+        if (guard != null && !guard.isCapturePairCurrent(pair)) {
+            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.SESSION_CHANGED, session, null,
+                "A source generation changed before atomic capture commit"))
+        }
+    }
+
     private fun validatePair(pair: CapturePair, session: String): CapturePair {
         requireSession(session)
-        val time = now()
-        val thermalAge = pair.thermal.timing.ageAt(time)
-        val visibleAge = pair.visible.timing.ageAt(time)
-        val offset = if (thermalAge != null && visibleAge != null) abs(thermalAge - visibleAge) else null
-        val code = when {
-            pair.session != session || pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE ||
-                pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
-                thermalAge == null || visibleAge == null ||
-                thermalAge > MAX_AGE_NANOS || visibleAge > MAX_AGE_NANOS -> Code.PAIR_UNAVAILABLE
-            pair.method == PairMethod.NEAREST_FRESH && offset != null && offset > MAX_OFFSET_NANOS ->
-                Code.PAIR_TOO_FAR_APART
-            else -> null
-        }
-        if (code != null) {
-            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, code, session, null, assessment().detail()))
-        }
-        return pair.copy(
-            differenceNanos = if (pair.method == PairMethod.NEAREST_FRESH) offset else pair.differenceNanos ?: offset,
-            thermalAgeNanos = thermalAge,
-            visibleAgeNanos = visibleAge
-        )
+        val validated = PairedCaptureValidation.validate(pair, session, current.mode, now())
+        requirePairCurrent(validated, session)
+        return validated
     }
 
     private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming, preferRecent = true)
@@ -505,6 +556,15 @@ private fun now(): Long = SystemClock.elapsedRealtimeNanos()
 
 private fun decode(frame: PreviewFrame): Bitmap {
     val bytes = frame.pixels.copy()
+    if (frame.format.encoding.equals("NV21", ignoreCase = true)) {
+        require(bytes.size == frame.format.width * frame.format.height * 3 / 2) { "Malformed NV21 callback length" }
+        val encoded = java.io.ByteArrayOutputStream()
+        check(YuvImage(bytes, android.graphics.ImageFormat.NV21, frame.format.width, frame.format.height, null)
+            .compressToJpeg(Rect(0, 0, frame.format.width, frame.format.height), 90, encoded)) { "NV21 display conversion failed" }
+        return checkNotNull(BitmapFactory.decodeByteArray(encoded.toByteArray(), 0, encoded.size())) {
+            "Converted UVC callback was not decodable"
+        }
+    }
     if (frame.format.encoding.uppercase(java.util.Locale.ROOT) !in setOf("PNG", "JPEG", "JPG", "WEBP", "BMP")) {
         throw UnsupportedOperationException("No decoder for ${frame.format.encoding}")
     }

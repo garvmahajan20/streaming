@@ -45,6 +45,17 @@ class PairWindowTest {
         assertNull(window.assess("current", ns(1000)).problem)
     }
 
+    @Test fun newSourceGenerationCannotPairWithFramesFromPreviousGeneration() {
+        val window = PairWindow()
+        val oldThermal = frame(Feed.THERMAL, 950).copy(sourceGeneration = 1)
+        window.add(oldThermal)
+        window.add(frame(Feed.VISIBLE, 970).copy(sourceGeneration = 3))
+        window.add(frame(Feed.THERMAL, 990).copy(sourceGeneration = 2))
+        val assessment = window.assess("current", ns(1000))
+        assertNull(assessment.problem)
+        assertEquals(2L, assessment.thermal?.sourceGeneration)
+    }
+
     @Test fun rejectsLargeOffsetsAndDifferentClocks() {
         val window = PairWindow()
         window.add(frame(Feed.THERMAL, 990))

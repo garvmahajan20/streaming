@@ -3,6 +3,8 @@ package com.pairedcapture.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -13,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -82,7 +85,16 @@ private fun CaptureApp(model: CaptureViewModel) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.cameraPermissionGranted(it)
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+    LaunchedEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        } else model.cameraPermissionGranted(true)
+    }
     var reportToWrite by rememberSaveable { mutableStateOf<String?>(null) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val body = reportToWrite
@@ -115,6 +127,19 @@ private fun CaptureApp(model: CaptureViewModel) {
             lifecycle.removeObserver(observer)
             model.setPreviewScreen(false)
         }
+    }
+
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> model.appForegrounded(true)
+                Lifecycle.Event.ON_PAUSE -> model.appForegrounded(false)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) model.appForegrounded(true)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     BackHandler(page == Page.MEDIA && selected != null) { selected = null }
@@ -160,7 +185,7 @@ private fun CaptureApp(model: CaptureViewModel) {
                     if (entry != null) MediaDetail(entry, onBack = { selected = null })
                     else MediaList(ui.entries) { selected = it.id }
                 }
-                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report,
+                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing, model::runHardwarePreflight,
                     copy = {
                         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         manager.setPrimaryClip(ClipData.newPlainText("E8 diagnostics", ui.report.summary()))
@@ -199,7 +224,8 @@ private fun CaptureScreen(
     var options by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val pane: @Composable (Modifier, Feed, Picture?, Boolean) -> Unit = { modifier, feed, picture, stale ->
-            PreviewPane(modifier, "$fixtureLabel ${feed.label()}", picture, stale) {
+            val sourceLabel = if (ui.mode == SourceMode.USB && feed == Feed.VISIBLE) "Android phone rear RGB" else "$fixtureLabel ${feed.label()}"
+            PreviewPane(modifier, sourceLabel, picture, stale) {
                 model.displayed(feed, it.frame.session, it.frame.sequence)
             }
         }
@@ -434,14 +460,28 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
 }
 
 @Composable
-private fun DiagnosticsScreen(report: DiagnosticReport, copy: () -> Unit, export: () -> Unit) {
+private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolean, changing: Boolean, runPreflight: () -> Unit,
+    copy: () -> Unit, export: () -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Text("Diagnostics", style = MaterialTheme.typography.headlineSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = copy) { Text("Copy summary") }
-                Button(onClick = export) { Text("Export report") }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = copy) { Text("Copy summary") }
+                    Button(onClick = export) { Text("Export report") }
+                }
+                OutlinedButton(onClick = runPreflight, enabled = !preflightRunning && !changing, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (preflightRunning) "Preflight running…" else "Run hardware preflight")
+                }
+            }
+        }
+        if (report.preflightChecks.isNotEmpty()) {
+            item { Text("Hardware preflight", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+            items(report.preflightChecks) { check ->
+                DiagnosticCard("${if (check.passed) "PASS" else "FAIL"} · ${check.name}",
+                    "${check.at}\n${check.detail}" +
+                        if (check.exceptionFrames.isEmpty()) "" else "\n${check.exceptionFrames.joinToString("\n")}")
             }
         }
         item { DiagnosticCard("Connection", report.identity) }

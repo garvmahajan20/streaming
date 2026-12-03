@@ -51,6 +51,7 @@ internal class PairWindow {
             Feed.VISIBLE -> visible
             Feed.MSX -> return
         }
+        if (queue.lastOrNull()?.sourceGeneration?.let { it != frame.sourceGeneration } == true) queue.clear()
         if (queue.size == 24) queue.removeFirst()
         queue.addLast(frame)
     }

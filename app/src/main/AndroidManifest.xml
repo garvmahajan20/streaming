@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <application android:label="E8 Paired Capture" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">

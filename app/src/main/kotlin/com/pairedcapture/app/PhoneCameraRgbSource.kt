@@ -6,9 +6,12 @@ import android.content.pm.PackageManager
 import android.graphics.ImageFormat as AndroidImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
@@ -16,29 +19,44 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.streaming.capture.api.ANDROID_ARRIVAL_CLOCK
+import com.streaming.capture.api.AcquisitionType
 import com.streaming.capture.api.Feed
 import com.streaming.capture.api.FrameTiming
 import com.streaming.capture.api.ImageFormat
+import com.streaming.capture.api.OriginalImage
 import com.streaming.capture.api.OwnedBytes
 import com.streaming.capture.api.PreviewFrame
+import com.streaming.capture.api.PhysicalSourceId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal class CameraStillTimeoutException(message: String) : Exception(message)
+internal const val CAMERA_INIT_TIMEOUT_MILLIS = 15_000L
+internal const val CAMERA_STILL_TIMEOUT_MILLIS = 8_000L
 
 /**
- * Captures live RGB frames from the Android phone's rear camera via CameraX
- * and emits them as PreviewFrame(Feed.VISIBLE) for the right pane.
+ * Captures live RGB preview frames (ImageAnalysis) and genuine still photographs
+ * (ImageCapture) from the Android phone's rear camera via CameraX.
  */
-internal class PhoneCameraRgbSource(context: Context) {
+internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFailure: (Throwable) -> Unit = {}) {
 
     private val appContext = context.applicationContext
-    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val sequence = AtomicLong(0L)
+    private val generation = AtomicLong(0L)
+    private val lifecycleMutex = Mutex()
 
     private val _frames = MutableSharedFlow<PreviewFrame>(extraBufferCapacity = 4)
     val frames: Flow<PreviewFrame> = _frames.asSharedFlow()
@@ -48,6 +66,9 @@ internal class PhoneCameraRgbSource(context: Context) {
 
     @Volatile
     private var cameraProvider: ProcessCameraProvider? = null
+
+    @Volatile
+    private var imageCapture: ImageCapture? = null
 
     private val lifecycleOwner = object : LifecycleOwner {
         val registry = LifecycleRegistry(this)
@@ -59,34 +80,49 @@ internal class PhoneCameraRgbSource(context: Context) {
             PackageManager.PERMISSION_GRANTED
 
     suspend fun start(sessionId: String) {
-        if (!hasCameraPermission()) return
-        activeSessionId = sessionId
-        val provider = withContext(Dispatchers.Main) {
-            lifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
-            val future = ProcessCameraProvider.getInstance(appContext)
-            withContext(Dispatchers.IO) { future.get() }
-        }
-        cameraProvider = provider
+        CameraPermission.require(hasCameraPermission())
+        withCameraDeadline(CAMERA_INIT_TIMEOUT_MILLIS, "CameraX initialization") {
+            lifecycleMutex.withLock {
+                if (activeSessionId == sessionId && imageCapture != null) return@withLock
+                stopInternal()
+                val activeGeneration = generation.incrementAndGet()
+                activeSessionId = sessionId
+                try {
+                    val provider = withContext(Dispatchers.Main.immediate) {
+                        lifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
+                        awaitCameraProvider()
+                    }
+                    cameraProvider = provider
 
-        val analysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .build()
+                    imageCapture = capture
 
-        analysis.setAnalyzer(analysisExecutor) { image ->
+                    analysis.setAnalyzer(cameraExecutor) { image ->
             try {
                 val currentSession = activeSessionId
-                if (currentSession != null) {
-                    val jpeg = imageProxyToJpeg(image)
-                    if (jpeg != null) {
+                if (currentSession != null && SourceFrameEligibility.matches(currentSession, activeGeneration,
+                        activeSessionId, generation.get())) {
+                    val converted = try {
+                        imageProxyToJpeg(image)
+                    } catch (error: Exception) {
+                        onAnalysisFailure(error)
+                        null
+                    }
+                    if (converted != null) {
                         val nowNanos = SystemClock.elapsedRealtimeNanos()
                         _frames.tryEmit(
                             PreviewFrame(
-                                pixels = OwnedBytes(jpeg),
+                                pixels = OwnedBytes(converted.bytes),
                                 feed = Feed.VISIBLE,
                                 format = ImageFormat(
                                     encoding = "JPEG",
-                                    width = image.width,
-                                    height = image.height,
+                                    width = converted.width,
+                                    height = converted.height,
                                     orientationDegrees = image.imageInfo.rotationDegrees
                                 ),
                                 timing = FrameTiming(
@@ -94,52 +130,159 @@ internal class PhoneCameraRgbSource(context: Context) {
                                     arrivalClock = ANDROID_ARRIVAL_CLOCK
                                 ),
                                 session = currentSession,
-                                sequence = sequence.incrementAndGet()
+                                sequence = sequence.incrementAndGet(),
+                                sourceIdentity = PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB,
+                                sourceGeneration = activeGeneration,
+                                acquisitionType = AcquisitionType.CAMERAX_PREVIEW_FRAME
                             )
                         )
                     }
                 }
+            } catch (error: Exception) {
+                onAnalysisFailure(error)
             } finally {
                 image.close()
             }
-        }
+                    }
 
-        withContext(Dispatchers.Main) {
-            provider.unbindAll()
-            provider.bindToLifecycle(
-                lifecycleOwner,
-                CameraSelector.DEFAULT_BACK_CAMERA,
-                analysis
+                    withContext(Dispatchers.Main.immediate) {
+                        if (boundUseCases.isNotEmpty()) provider.unbind(*boundUseCases.toTypedArray())
+                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
+                        boundUseCases = listOf(analysis, capture)
+                    }
+                } catch (error: Throwable) {
+                    activeSessionId = null
+                    generation.incrementAndGet()
+                    imageCapture = null
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        cameraProvider?.let { existing ->
+                            if (boundUseCases.isNotEmpty()) existing.unbind(*boundUseCases.toTypedArray())
+                        }
+                        boundUseCases = emptyList()
+                        lifecycleOwner.registry.currentState = Lifecycle.State.CREATED
+                    }
+                    throw error
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitCameraProvider(): ProcessCameraProvider = suspendCancellableCoroutine { continuation ->
+        try {
+            val future = ProcessCameraProvider.getInstance(appContext)
+            future.addListener({
+                if (!continuation.isActive) return@addListener
+                try { continuation.resume(future.get()) }
+                catch (error: Exception) { continuation.resumeWithException(error) }
+            }, appContext.mainExecutor)
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
+        }
+    }
+
+    fun isCurrent(frame: PreviewFrame): Boolean = SourceFrameEligibility.matches(frame.session,
+        frame.sourceGeneration, activeSessionId, generation.get()) &&
+        frame.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB
+
+    fun isCurrent(image: OriginalImage): Boolean = image.sessionId?.let {
+        SourceFrameEligibility.matches(it, image.sourceGeneration, activeSessionId, generation.get())
+    } == true &&
+        image.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB
+
+    suspend fun captureStillFrame(sessionId: String): PreviewFrame {
+        val capture = imageCapture
+            ?: throw IllegalStateException("PhoneCameraRgbSource ImageCapture is not bound")
+        val requestGeneration = generation.get()
+        if (activeSessionId != sessionId || requestGeneration <= 0L) {
+            throw IllegalStateException("PhoneCameraRgbSource session mismatch")
+        }
+        val requester = StillCaptureRequester { callback ->
+            capture.takePicture(
+                cameraExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        try {
+                            require(image.format == AndroidImageFormat.JPEG) { "ImageCapture returned non-JPEG format ${image.format}" }
+                            val buffer = image.planes.firstOrNull()?.buffer
+                            val bytes = if (buffer != null) {
+                                ByteArray(buffer.remaining()).also { buffer.get(it) }
+                            } else {
+                                ByteArray(0)
+                            }
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            callback(Result.success(StillCaptureResult(bytes, image.width, image.height,
+                                bounds.outWidth, bounds.outHeight, image.imageInfo.rotationDegrees)))
+                        } catch (error: Exception) {
+                            callback(Result.failure(error))
+                        } finally {
+                            image.close()
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        callback(Result.failure(exception))
+                    }
+                }
             )
+        }
+        return try {
+            withCameraDeadline(CAMERA_STILL_TIMEOUT_MILLIS, "CameraX ImageCapture") {
+                requestCameraStill(sessionId, requestGeneration, requester,
+                    currentSession = { activeSessionId }, currentGeneration = { generation.get() },
+                    nextSequence = { sequence.incrementAndGet() })
+            }
+        } catch (timeout: CameraOperationTimeoutException) {
+            throw CameraStillTimeoutException(timeout.message ?: "CameraX still capture timed out")
         }
     }
 
     suspend fun stop() {
+        lifecycleMutex.withLock { stopInternal() }
+    }
+
+    private suspend fun stopInternal() {
         activeSessionId = null
-        withContext(Dispatchers.Main) {
-            cameraProvider?.unbindAll()
+        generation.incrementAndGet()
+        imageCapture = null
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            cameraProvider?.let { provider ->
+                if (boundUseCases.isNotEmpty()) provider.unbind(*boundUseCases.toTypedArray())
+            }
+            boundUseCases = emptyList()
             lifecycleOwner.registry.currentState = Lifecycle.State.CREATED
         }
     }
 
-    private fun imageProxyToJpeg(image: ImageProxy): ByteArray? {
+    fun shutdown() {
+        cameraExecutor.shutdown()
+    }
+
+    private var boundUseCases: List<androidx.camera.core.UseCase> = emptyList()
+
+    private data class ConvertedJpeg(val bytes: ByteArray, val width: Int, val height: Int)
+
+    private fun imageProxyToJpeg(image: ImageProxy): ConvertedJpeg? {
         if (image.format != AndroidImageFormat.YUV_420_888 || image.planes.size < 3) return null
-        val yBuffer = image.planes[0].buffer
-        val uBuffer = image.planes[1].buffer
-        val vBuffer = image.planes[2].buffer
-
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
-
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
+        val width = image.width
+        val height = image.height
+        val crop = image.cropRect
+        val planes = image.planes
+        val nv21 = Yuv420Converter.toNv21(width, height,
+            Yuv420Crop(crop.left, crop.top, crop.right, crop.bottom),
+            YuvPlaneData(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride),
+            YuvPlaneData(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride),
+            YuvPlaneData(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride)) ?: return null
 
         val out = ByteArrayOutputStream()
-        val yuvImage = YuvImage(nv21, AndroidImageFormat.NV21, image.width, image.height, null)
-        yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), 85, out)
-        return out.toByteArray()
+        val yuvImage = YuvImage(nv21.bytes, AndroidImageFormat.NV21, nv21.width, nv21.height, null)
+        check(yuvImage.compressToJpeg(Rect(0, 0, nv21.width, nv21.height), 85, out)) { "YUV conversion failed" }
+        return ConvertedJpeg(out.toByteArray(), nv21.width, nv21.height)
+    }
+}
+
+internal object CameraPermission {
+    fun require(granted: Boolean) {
+        if (!granted) throw SecurityException("CAMERA permission not granted for PhoneCameraRgbSource")
     }
 }
