@@ -28,14 +28,17 @@ internal data class PreflightCheck(
     val passed: Boolean,
     val detail: String,
     val exceptionFrames: List<String> = emptyList(),
-    val at: Instant = Instant.now()
-)
+    val at: Instant = Instant.now(),
+    val skipped: Boolean = false
+) {
+    val status get() = if (skipped) "SKIPPED" else if (passed) "PASS" else "FAIL"
+}
 
 internal fun preflightChecksJson(checks: List<PreflightCheck>): JSONArray = JSONArray(checks.map { check ->
     JSONObject().apply {
         put("name", check.name)
         put("passed", check.passed)
-        put("status", if (check.passed) "PASS" else "FAIL")
+        put("status", check.status)
         put("detail", check.detail)
         put("at", check.at.toString())
         put("exceptionFrames", JSONArray(check.exceptionFrames))
@@ -101,8 +104,14 @@ internal data class DiagnosticReport(
     fun summary(): String = "$identity\n\nTHERMAL\n${thermal.summary()}\n\nVISIBLE\n" +
         "${visible.summary()}\n\nPairing method: ${method ?: "unknown"}\n$pair\n" +
         (if (preflightChecks.isEmpty()) "\nPreflight: not run\n" else "\nPreflight checks:\n" +
-            preflightChecks.joinToString("\n") { "${if (it.passed) "PASS" else "FAIL"} ${it.name}: ${it.detail}" } + "\n") +
-        "First failure: ${firstFailure?.let { "${it.stage} · ${it.code} · ${it.detail()}" } ?: "none"}"
+            preflightChecks.joinToString("\n") { "${it.status} ${it.name}: ${it.detail}" } + "\n") +
+        "First failure: ${firstFailure?.let { "${it.stage} · ${it.code} · ${it.detail()}" } ?: "none"}" +
+        "\nRecent failures (oldest first):\n" + events.filter { event ->
+            event.code !in setOf("STAGE_REACHED", "PREFLIGHT_PASS", "PREFLIGHT_SKIPPED") && informationalCodes.none { it.name == event.code }
+        }.takeLast(8).joinToString("\n\n") { event ->
+            "${event.at} ${event.stage} / ${event.code} / ${event.source?.label() ?: "source unspecified"}" +
+                "\nSession ${event.session ?: "unknown"} · ${event.elapsedNanos.millis()}\n${event.detail()}"
+        }.ifEmpty { "none" }
 
     fun json(): String = JSONObject().apply {
         put("reportId", id)
@@ -189,9 +198,9 @@ internal class Diagnostics {
     fun recordPreflight(check: PreflightCheck, session: String?) {
         if (preflight.size == 100) preflight.removeFirst()
         preflight.addLast(check)
-        val event = ReportEvent(check.at, Stage.CAPTURE, if (check.passed) "PREFLIGHT_PASS" else "PREFLIGHT_FAIL",
+        val event = ReportEvent(check.at, Stage.CAPTURE, "PREFLIGHT_${check.status}",
             session, elapsed(), "${check.name}: ${check.detail}", null, null, check.exceptionFrames)
-        if (!check.passed && firstFailure == null) firstFailure = event
+        if (!check.passed && !check.skipped && firstFailure == null) firstFailure = event
         append(event)
     }
 
@@ -214,6 +223,8 @@ internal data class Notice(val observation: String, val action: String? = null)
 internal fun Code.notice(feed: Feed?): Notice {
     val which = feed?.label() ?: "Preview"
     return when (this) {
+        Code.USB_ENUMERATION_FAILED -> Notice("Android USB inventory could not be read.", "Retry and copy the diagnostic summary.")
+        Code.MEDIA_ACTION_FAILED -> Notice("The selected file operation failed.", "Copy the diagnostic summary for the operation and cause.")
         Code.USB_HOST_UNAVAILABLE -> Notice("This phone does not report USB-host support.", "Use a USB-host capable phone and scan again.")
         Code.USB_NO_DEVICE -> Notice("Android sees no USB device.", "Check camera power, the data cable and the OTG adapter. Scan again.")
         Code.USB_DEVICE_UNRECOGNIZED -> Notice("USB device detected; no adapter matched.", "Export the USB inventory from Diagnostics.")

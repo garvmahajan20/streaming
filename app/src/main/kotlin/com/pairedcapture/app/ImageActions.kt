@@ -30,7 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun ImageActions(image: SavedImage, label: String) {
+internal fun ImageActions(image: SavedImage, label: String, report: (String, Exception) -> Unit) {
     val context = LocalContext.current
     val file = image.file
     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.ROOT))
@@ -52,6 +52,7 @@ internal fun ImageActions(image: SavedImage, label: String) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                report("Download $label (${image.format.encoding})", e)
                 notify("Could not download $label: ${e.localizedMessage}")
             } finally {
                 saving = false
@@ -64,6 +65,7 @@ internal fun ImageActions(image: SavedImage, label: String) {
     Column {
         OutlinedButton(onClick = {
             try {
+                check(file.isFile && file.canRead() && file.length() > 0) { "Saved original is missing, empty or unreadable" }
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.capturefiles", file)
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = mime
@@ -73,11 +75,15 @@ internal fun ImageActions(image: SavedImage, label: String) {
                 }
                 context.startActivity(Intent.createChooser(send, "Share $label"))
             } catch (e: Exception) {
+                report("Share $label (${image.format.encoding})", e)
                 notify("Could not share $label: ${e.localizedMessage}")
             }
         }, modifier = Modifier.fillMaxWidth()) { Text("Share") }
         OutlinedButton(onClick = {
-            if (Build.VERSION.SDK_INT >= 29) save(null) else picker.launch(filename)
+            if (Build.VERSION.SDK_INT >= 29) save(null) else try { picker.launch(filename) } catch (e: Exception) {
+                report("Open download destination for $label", e)
+                notify("Download destination unavailable · See Diagnostics")
+            }
         }, enabled = !saving, modifier = Modifier.fillMaxWidth()) { Text(if (saving) "Saving…" else "Download") }
     }
 }

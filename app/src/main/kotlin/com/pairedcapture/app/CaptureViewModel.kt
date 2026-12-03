@@ -203,7 +203,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         val active = sourceOrNull() ?: return
         if (!granted) {
             record(DiagnosticEvent(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, current.session, null,
-                "Android rear camera permission was denied; USB diagnostics remain available."))
+                "Android rear camera permission was denied; enable Camera in app permissions and retry.", Feed.VISIBLE))
             return
         }
         val session = current.session ?: return
@@ -453,7 +453,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         val time = now()
         val key = event.code to event.source
         val previous = lastFailureAt[key]
-        if (event.code !in setOf(Code.CAPTURE_WRITE_FAILED, Code.UNEXPECTED_FAILURE, Code.USB_DISCONNECTED,
+        if (event.code !in setOf(Code.MEDIA_ACTION_FAILED, Code.CAPTURE_WRITE_FAILED, Code.UNEXPECTED_FAILURE, Code.USB_DISCONNECTED,
                 Code.SESSION_CHANGED, Code.USB_PERMISSION_DENIED) && previous != null && time - previous < 1_000_000_000L) return
         lastFailureAt[key] = time
         diagnostics.record(event)
@@ -462,6 +462,11 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             event.code == Code.MSX_MODE_ACTIVE
         ) activeNotice = event
         publish()
+    }
+
+    fun reportFileError(operation: String, feed: Feed?, error: Exception) {
+        record(DiagnosticEvent(Stage.STORAGE, Code.MEDIA_ACTION_FAILED, current.session, null,
+            "$operation failed: ${error.javaClass.simpleName} · ${error.message ?: "no platform message"}", feed).withTrace(error))
     }
 
     private fun unexpected(stage: Stage, error: Throwable) {
@@ -586,5 +591,5 @@ internal fun Bitmap.oriented(degrees: Int): Bitmap {
 
 internal fun DiagnosticEvent.withTrace(error: Throwable): DiagnosticEvent =
     copy(exceptionFrames = generateSequence(error) { it.cause }.take(6).flatMap { cause ->
-        sequenceOf(cause.javaClass.name) + cause.stackTrace.take(12).asSequence().map { it.toString() }
+        sequenceOf("${cause.javaClass.name}: ${cause.message ?: "no platform message"}") + cause.stackTrace.take(12).asSequence().map { it.toString() }
     }.toList())

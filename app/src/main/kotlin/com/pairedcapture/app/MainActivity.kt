@@ -110,6 +110,7 @@ private fun CaptureApp(model: CaptureViewModel) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    model.reportFileError("Write diagnostic export", null, e)
                     "Report could not be exported. ${e.message ?: "Choose another destination."}"
                 }
                 snackbar.showSnackbar(status)
@@ -182,7 +183,7 @@ private fun CaptureApp(model: CaptureViewModel) {
                 Page.CAPTURE -> Unit
                 Page.MEDIA -> {
                     val entry = ui.entries.firstOrNull { it.id == selected }
-                    if (entry != null) MediaDetail(entry, onBack = { selected = null })
+                    if (entry != null) MediaDetail(entry, model, onBack = { selected = null })
                     else MediaList(ui.entries) { selected = it.id }
                 }
                 Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing, model::runHardwarePreflight,
@@ -192,8 +193,14 @@ private fun CaptureApp(model: CaptureViewModel) {
                         scope.launch { snackbar.showSnackbar("Diagnostic summary copied") }
                     },
                     export = {
-                        reportToWrite = ui.report.json()
-                        export.launch("e8-diagnostics-${ui.report.state.mode.name.lowercase()}-${ui.report.id}.json")
+                        try {
+                            reportToWrite = ui.report.json()
+                            export.launch("e8-diagnostics-${ui.report.state.mode.name.lowercase()}-${ui.report.id}.json")
+                        } catch (e: Exception) {
+                            reportToWrite = null
+                            model.reportFileError("Open diagnostic export destination", null, e)
+                            scope.launch { snackbar.showSnackbar("Export unavailable. Use Copy summary.") }
+                        }
                     })
             }
         }
@@ -414,7 +421,7 @@ private fun MediaList(entries: List<MediaEntry>, open: (MediaEntry) -> Unit) {
 }
 
 @Composable
-private fun MediaDetail(entry: MediaEntry, onBack: () -> Unit) {
+private fun MediaDetail(entry: MediaEntry, model: CaptureViewModel, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         TextButton(onClick = onBack) { Text("Back to Media") }
@@ -422,24 +429,34 @@ private fun MediaDetail(entry: MediaEntry, onBack: () -> Unit) {
         Text(formatDate(entry.date), color = palette.onSurfaceVariant)
         Text(entry.id, style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StoredPane(Modifier.weight(1f), "Thermal", entry.thermal)
-            StoredPane(Modifier.weight(1f), "Visible RGB", entry.visible)
+            StoredPane(Modifier.weight(1f), "Thermal", entry.thermal) { operation, error ->
+                model.reportFileError(operation, Feed.THERMAL, error)
+            }
+            StoredPane(Modifier.weight(1f), "Visible RGB", entry.visible) { operation, error ->
+                model.reportFileError(operation, Feed.VISIBLE, error)
+            }
         }
     }
 }
 
 @Composable
-private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
+private fun StoredPane(modifier: Modifier, name: String, image: SavedImage, report: (String, Exception) -> Unit) {
     var finished by remember(image) { mutableStateOf(false) }
     var bitmap by remember(image) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(image) {
-        bitmap = withContext(Dispatchers.IO) {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(image.file.path, bounds)
-            var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
-            BitmapFactory.decodeFile(image.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
-                ?.oriented(image.format.orientationDegrees)
+        try {
+            bitmap = withContext(Dispatchers.IO) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(image.file.path, bounds)
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+                BitmapFactory.decodeFile(image.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?.oriented(image.format.orientationDegrees)
+            } ?: error("Saved ${image.format.encoding} ${image.format.width}x${image.format.height} original could not be decoded (${image.file.length()} bytes)")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            report("Open $name in Media", e)
         }
         finished = true
     }
@@ -449,10 +466,10 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
             contentAlignment = Alignment.Center) {
             bitmap?.let {
                 Image(it.asImageBitmap(), "$name original", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            } ?: Text(if (finished) "Original saved · Preview unavailable" else "Opening original",
+            } ?: Text(if (finished) "Preview unavailable · See Diagnostics" else "Opening original",
                 Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         }
-        ImageActions(image, name)
+        ImageActions(image, name, report)
         Text("${image.format.width} × ${image.format.height} · ${image.format.encoding}",
             style = MaterialTheme.typography.bodySmall)
         Text(image.mode, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
@@ -479,7 +496,7 @@ private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolea
         if (report.preflightChecks.isNotEmpty()) {
             item { Text("Hardware preflight", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
             items(report.preflightChecks) { check ->
-                DiagnosticCard("${if (check.passed) "PASS" else "FAIL"} · ${check.name}",
+                DiagnosticCard("${check.status} · ${check.name}",
                     "${check.at}\n${check.detail}" +
                         if (check.exceptionFrames.isEmpty()) "" else "\n${check.exceptionFrames.joinToString("\n")}")
             }
