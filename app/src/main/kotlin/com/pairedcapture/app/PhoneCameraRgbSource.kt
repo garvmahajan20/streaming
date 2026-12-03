@@ -8,6 +8,9 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import androidx.camera.core.Camera
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -70,6 +73,10 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
     @Volatile
     private var imageCapture: ImageCapture? = null
 
+    private var boundCamera: Camera? = null
+    private data class FocusSurface(val generation: Long, val width: Int, val height: Int, val left: Int, val top: Int)
+    @Volatile private var focusSurface: FocusSurface? = null
+
     private val lifecycleOwner = object : LifecycleOwner {
         val registry = LifecycleRegistry(this)
         override val lifecycle: Lifecycle get() = registry
@@ -114,6 +121,9 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
                         null
                     }
                     if (converted != null) {
+                        val crop = image.cropRect
+                        focusSurface = FocusSurface(activeGeneration, image.width, image.height,
+                            crop.left + (crop.left and 1), crop.top + (crop.top and 1))
                         val nowNanos = SystemClock.elapsedRealtimeNanos()
                         _frames.tryEmit(
                             PreviewFrame(
@@ -147,7 +157,7 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
 
                     withContext(Dispatchers.Main.immediate) {
                         if (boundUseCases.isNotEmpty()) provider.unbind(*boundUseCases.toTypedArray())
-                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
+                        boundCamera = provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
                         boundUseCases = listOf(analysis, capture)
                     }
                 } catch (error: Throwable) {
@@ -188,6 +198,31 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
         SourceFrameEligibility.matches(it, image.sourceGeneration, activeSessionId, generation.get())
     } == true &&
         image.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB
+
+    suspend fun focus(frame: PreviewFrame, x: Float, y: Float) {
+        check(isCurrent(frame)) { "Rear preview changed. Tap again." }
+        val surface = checkNotNull(focusSurface?.takeIf { it.generation == frame.sourceGeneration })
+        val camera = checkNotNull(boundCamera) { "Rear camera is unavailable." }
+        val analysis = boundUseCases.filterIsInstance<ImageAnalysis>().single()
+        val factory = SurfaceOrientedMeteringPointFactory(surface.width.toFloat(), surface.height.toFloat(), analysis)
+        val point = factory.createPoint(surface.left + x * frame.format.width, surface.top + y * frame.format.height)
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+            .setAutoCancelDuration(5, java.util.concurrent.TimeUnit.SECONDS).build()
+        check(camera.cameraInfo.isFocusMeteringSupported(action)) { "This rear camera does not support tap-to-focus." }
+        val result = camera.cameraControl.startFocusAndMetering(action)
+        val locked = suspendCancellableCoroutine<Boolean> { continuation ->
+            result.addListener({
+                if (continuation.isActive) {
+                    try {
+                        continuation.resume(result.get().isFocusSuccessful)
+                    } catch (error: Exception) {
+                        continuation.resumeWithException(error.cause ?: error)
+                    }
+                }
+            }, ContextCompat.getMainExecutor(appContext))
+        }
+        check(locked) { "Focus did not lock. Try a higher-contrast edge." }
+    }
 
     suspend fun captureStillFrame(sessionId: String): PreviewFrame {
         val capture = imageCapture
@@ -242,6 +277,8 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
     }
 
     private suspend fun stopInternal() {
+        boundCamera = null
+        focusSurface = null
         activeSessionId = null
         generation.incrementAndGet()
         imageCapture = null
