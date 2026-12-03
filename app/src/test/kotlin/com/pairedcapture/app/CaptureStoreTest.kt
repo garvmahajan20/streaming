@@ -68,6 +68,37 @@ class CaptureStoreTest {
         assertTrue(store.recoverAndList().isEmpty())
     }
 
+    @Test fun deleteOneCaptureRemovesBothOriginalsAndSurvivesRecovery() = runBlocking {
+        val root = File(temporary.root, "delete-one")
+        val store = CaptureStore(root)
+        val first = store.save(pair(), SourceMode.USB, StudyMetadata("", null, null), false) { }
+        store.save(pair(), SourceMode.USB, StudyMetadata("", null, null), false) { }
+
+        store.deleteCapture(first.id)
+
+        assertFalse(first.thermal.file.exists())
+        assertFalse(first.visible.file.exists())
+        assertEquals(1, CaptureStore(root).recoverAndList().size)
+    }
+
+    @Test fun clearMediaRemovesCommittedPairsButKeepsStagedDirectoryAndRejectsTraversal() = runBlocking {
+        val root = File(temporary.root, "clear-media")
+        val store = CaptureStore(root)
+        repeat(2) { store.save(pair(), SourceMode.USB, StudyMetadata("", null, null), false) { } }
+        val staged = File(root, ".pending-in-flight").apply { mkdirs() }
+        File(staged, "partial").writeBytes(byteArrayOf(1))
+        val interruptedDelete = File(root, ".deleting-capture-interrupted").apply { mkdirs() }
+        File(interruptedDelete, "partial").writeBytes(byteArrayOf(2))
+
+        store.clearMedia()
+
+        assertTrue(store.list().isEmpty())
+        assertTrue(staged.exists())
+        assertTrue(runCatching { store.deleteCapture("../manifest.json") }.isFailure)
+        assertTrue(CaptureStore(root).recoverAndList().isEmpty())
+        assertFalse(interruptedDelete.exists())
+    }
+
     private fun pair(): CapturePair {
         val thermal = OriginalImage(
             OwnedBytes(byteArrayOf(1, 2, 3)), Feed.THERMAL, ImageFormat("NV21", 2, 2, 0),

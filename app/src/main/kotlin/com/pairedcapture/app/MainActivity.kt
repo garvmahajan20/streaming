@@ -98,6 +98,7 @@ private fun CaptureApp(model: CaptureViewModel) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    LaunchedEffect(model) { model.messages.collect { snackbar.showSnackbar(it) } }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         model.cameraPermissionGranted(it)
     }
@@ -197,7 +198,7 @@ private fun CaptureApp(model: CaptureViewModel) {
                 Page.MEDIA -> {
                     val entry = ui.entries.firstOrNull { it.id == selected }
                     if (entry != null) MediaDetail(entry, model, onBack = { selected = null })
-                    else MediaList(ui.entries) { selected = it.id }
+                    else MediaList(ui.entries, clearMedia = model::clearMedia) { selected = it.id }
                 }
                 Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing, model::runHardwarePreflight,
                     copy = {
@@ -423,10 +424,17 @@ private fun FaultSwitch(label: String, checked: Boolean, onChange: (Boolean) -> 
 }
 
 @Composable
-private fun MediaList(entries: List<MediaEntry>, open: (MediaEntry) -> Unit) {
+private fun MediaList(entries: List<MediaEntry>, clearMedia: () -> Unit, open: (MediaEntry) -> Unit) {
+    var confirmClear by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { Text("Media", style = MaterialTheme.typography.headlineSmall) }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Media", style = MaterialTheme.typography.headlineSmall)
+                OutlinedButton(onClick = { confirmClear = true }, enabled = entries.isNotEmpty()) { Text("Clear Media") }
+            }
+        }
         if (entries.isEmpty()) item { Text("Capture a pair to see it here.", color = palette.onSurfaceVariant) }
         items(entries, key = { it.id }) { entry ->
             Card(onClick = { open(entry) }, modifier = Modifier.fillMaxWidth()) {
@@ -438,10 +446,18 @@ private fun MediaList(entries: List<MediaEntry>, open: (MediaEntry) -> Unit) {
             }
         }
     }
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("Clear all Media?") },
+        text = { Text("This permanently deletes all saved capture pairs from this app.") },
+        confirmButton = { TextButton(onClick = { confirmClear = false; clearMedia() }) { Text("Delete all") } },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } }
+    )
 }
 
 @Composable
 private fun MediaDetail(entry: MediaEntry, model: CaptureViewModel, onBack: () -> Unit) {
+    var confirmDelete by remember(entry.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         TextButton(onClick = onBack) { Text("Back to Media") }
@@ -456,7 +472,15 @@ private fun MediaDetail(entry: MediaEntry, model: CaptureViewModel, onBack: () -
                 model.reportFileError(operation, Feed.VISIBLE, error)
             }
         }
+        OutlinedButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) { Text("Delete capture") }
     }
+    if (confirmDelete) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("Delete this capture?") },
+        text = { Text("Both the thermal and RGB originals will be removed.") },
+        confirmButton = { TextButton(onClick = { confirmDelete = false; model.deleteCapture(entry.id) }) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+    )
 }
 
 @Composable

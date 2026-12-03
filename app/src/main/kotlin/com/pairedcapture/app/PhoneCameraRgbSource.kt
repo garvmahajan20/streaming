@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
@@ -16,6 +17,8 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -48,6 +51,8 @@ import kotlin.coroutines.resumeWithException
 internal class CameraStillTimeoutException(message: String) : Exception(message)
 internal const val CAMERA_INIT_TIMEOUT_MILLIS = 15_000L
 internal const val CAMERA_STILL_TIMEOUT_MILLIS = 8_000L
+internal const val RGB_STILL_WIDTH = 320
+internal const val RGB_STILL_HEIGHT = 240
 
 /**
  * Captures live RGB preview frames (ImageAnalysis) and genuine still photographs
@@ -105,6 +110,11 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                     val capture = ImageCapture.Builder()
+                        // Match the E8's 4:3 frame for direct overlay/comparison.
+                        .setResolutionSelector(ResolutionSelector.Builder()
+                            .setResolutionStrategy(ResolutionStrategy(Size(RGB_STILL_WIDTH, RGB_STILL_HEIGHT),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                            .build())
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .build()
                     imageCapture = capture

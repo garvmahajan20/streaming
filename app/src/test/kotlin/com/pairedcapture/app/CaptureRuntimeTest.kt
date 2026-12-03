@@ -83,6 +83,9 @@ class CaptureRuntimeTest {
         assertFalse(UsbResumePolicy.shouldRetry(false, false, false, 0L, 2_000L))
         assertTrue(UsbResumePolicy.shouldRetry(false, false, false, 0L,
             UsbResumePolicy.PERMISSION_CALLBACK_TIMEOUT_MILLIS))
+        assertTrue(UsbResumePolicy.shouldRetry(false, false, false, 1L, 1L, permissionGranted = true))
+        assertTrue(UsbResumePolicy.shouldRetry(true, false, false, 1L, 1L, permissionGranted = true))
+        assertFalse(UsbResumePolicy.shouldRetry(true, true, false, 1L, null, permissionGranted = true))
         assertFalse(UsbResumePolicy.shouldRetry(true, false, false, 9_999L, null))
         assertTrue(UsbResumePolicy.shouldRetry(true, false, false,
             UsbResumePolicy.CAMERA_OPEN_TIMEOUT_MILLIS, null))
@@ -90,6 +93,17 @@ class CaptureRuntimeTest {
         assertTrue(UsbResumePolicy.shouldRetry(true, true, false,
             UsbResumePolicy.FIRST_FRAME_TIMEOUT_MILLIS, null))
         assertFalse(UsbResumePolicy.shouldRetry(true, true, true, 120_000L, null))
+        assertTrue(UsbResumePolicy.mayRetryFirstFrame(0))
+        assertTrue(UsbResumePolicy.mayRetryFirstFrame(UsbResumePolicy.MAX_AUTOMATIC_FRAME_RECOVERIES - 1))
+        assertFalse(UsbResumePolicy.mayRetryFirstFrame(UsbResumePolicy.MAX_AUTOMATIC_FRAME_RECOVERIES))
+    }
+
+    @Test fun foregroundResumeBeforeSourceInitializationIsRetainedUntilAttachCompletes() {
+        val lifecycle = ForegroundLifecycleState()
+        lifecycle.update(true) // Activity ON_RESUME while CaptureStore recovery is still running.
+        assertTrue(lifecycle.shouldResumeAfterSourceAttach())
+        lifecycle.update(false)
+        assertFalse(lifecycle.shouldResumeAfterSourceAttach())
     }
 
     @Test fun cameraDeadlinesFailBoundedOperationsAndPreserveCallerCancellation() = runBlocking {
@@ -129,9 +143,12 @@ class CaptureRuntimeTest {
         CameraPermission.require(true)
         assertTrue(runCatching { CameraPermission.require(false) }.exceptionOrNull() is SecurityException)
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3)
-        assertArrayEquals(jpeg, CameraStillPayload.validate(jpeg, 640, 480, 640, 480))
-        assertTrue(runCatching { CameraStillPayload.validate(byteArrayOf(1, 2, 3, 4, 5), 640, 480, 640, 480) }.isFailure)
-        assertTrue(runCatching { CameraStillPayload.validate(jpeg, 640, 480, 320, 240) }.isFailure)
+        assertEquals(320, RGB_STILL_WIDTH)
+        assertEquals(240, RGB_STILL_HEIGHT)
+        assertArrayEquals(jpeg, CameraStillPayload.validate(jpeg, 320, 240, 320, 240))
+        assertTrue(runCatching { CameraStillPayload.validate(byteArrayOf(1, 2, 3, 4, 5), 320, 240, 320, 240) }.isFailure)
+        assertTrue(runCatching { CameraStillPayload.validate(jpeg, 640, 480, 640, 480) }.isFailure)
+        assertTrue(runCatching { CameraStillPayload.validate(jpeg, 320, 240, 640, 480) }.isFailure)
     }
 
     @Test fun cameraStillRequestUsesCaptureRequesterAndProducesCameraXStillProvenance() = runBlocking {
@@ -139,7 +156,7 @@ class CaptureRuntimeTest {
         var requests = 0
         val requester = StillCaptureRequester { callback ->
             requests++
-            callback(Result.success(StillCaptureResult(jpeg, 640, 480, 640, 480, 90)))
+            callback(Result.success(StillCaptureResult(jpeg, 320, 240, 320, 240, 90)))
         }
         val frame = requestCameraStill("phone", 3, requester, { "phone" }, { 3L }, { 22L }, { 123L })
         assertEquals(1, requests)
@@ -148,6 +165,8 @@ class CaptureRuntimeTest {
         assertEquals(PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB, frame.sourceIdentity)
         assertEquals(AcquisitionType.CAMERAX_STILL, frame.acquisitionType)
         assertEquals("JPEG", frame.format.encoding)
+        assertEquals(320, frame.format.width)
+        assertEquals(240, frame.format.height)
         assertEquals(90, frame.format.orientationDegrees)
         assertArrayEquals(jpeg, frame.pixels.copy())
     }
@@ -232,31 +251,37 @@ class CaptureRuntimeTest {
     @Test fun pairedTransactionCommitsBothOriginalsAndOnlyThenReturnsMediaEntry() = runBlocking {
         val store = CaptureStore(File(temporary.root, "success"))
         var published = 0
+        var shutterFeedback = 0
         val result = PairedCaptureTransaction().execute(
             acquire = { pair() }, validate = { it },
-            commit = { candidate -> store.save(candidate, SourceMode.USB, StudyMetadata("", null, null), false) { } }
+            commit = { candidate -> store.save(candidate, SourceMode.USB, StudyMetadata("", null, null), false) { } },
+            onCommitted = { assertEquals(1, store.list().size); shutterFeedback++ }
         )
         if (result != null) published++
 
         assertNotNull(result)
         assertEquals(1, published)
+        assertEquals(1, shutterFeedback)
         assertEquals(1, store.recoverAndList().size)
     }
 
     @Test fun pairedTransactionStorageFailurePublishesNothingAndCanRetry() = runBlocking {
         val store = CaptureStore(File(temporary.root, "failure"))
         val transaction = PairedCaptureTransaction()
+        var feedback = 0
         val failed = runCatching {
             transaction.execute({ pair() }, { it }, { candidate ->
                 store.save(candidate, SourceMode.USB, StudyMetadata("", null, null), true) { }
-            })
+            }, onCommitted = { feedback++ })
         }
         assertTrue(failed.isFailure)
+        assertEquals(0, feedback)
         assertTrue(store.recoverAndList().isEmpty())
         val retry = transaction.execute({ pair() }, { it }, { candidate ->
             store.save(candidate, SourceMode.USB, StudyMetadata("", null, null), false) { }
-        })
+        }, onCommitted = { feedback++ })
         assertNotNull(retry)
+        assertEquals(1, feedback)
         assertEquals(1, store.list().size)
     }
 
@@ -265,23 +290,42 @@ class CaptureRuntimeTest {
         val entered = CompletableDeferred<Unit>()
         val waitForCancel = CompletableDeferred<CapturePair>()
         var commits = 0
+        var feedback = 0
         val job = launch {
             transaction.execute(
                 acquire = { entered.complete(Unit); waitForCancel.await() },
                 validate = { it },
-                commit = { commits++; fakeEntry() }
+                commit = { commits++; fakeEntry() },
+                onCommitted = { feedback++ }
             )
         }
         entered.await()
         job.cancelAndJoin()
         assertEquals(0, commits)
         val validationCancellation = runCatching {
-            transaction.execute({ pair() }, { throw CancellationException("cancelled before commit") }, { commits++; fakeEntry() })
+            transaction.execute({ pair() }, { throw CancellationException("cancelled before commit") }, { commits++; fakeEntry() }, { feedback++ })
         }.exceptionOrNull()
         assertTrue(validationCancellation is CancellationException)
         assertEquals(0, commits)
-        assertNotNull(transaction.execute({ pair() }, { it }, { commits++; fakeEntry() }))
+        assertNotNull(transaction.execute({ pair() }, { it }, { commits++; fakeEntry() }, { feedback++ }))
         assertEquals(1, commits)
+        assertEquals(1, feedback)
+    }
+
+    @Test fun failedAcquisitionAndFailedCommitNeverPlaySuccessFeedback() = runBlocking {
+        val transaction = PairedCaptureTransaction()
+        var feedback = 0
+        val acquisition = runCatching {
+            transaction.execute({ error("CameraX still failed") }, { it }, { fakeEntry() }, { feedback++ })
+        }.exceptionOrNull()
+        assertNotNull(acquisition)
+        assertEquals(0, feedback)
+
+        val commit = runCatching {
+            transaction.execute({ pair() }, { it }, { error("storage failed") }, { feedback++ })
+        }.exceptionOrNull()
+        assertNotNull(commit)
+        assertEquals(0, feedback)
     }
 
     @Test fun repeatedShutterPressWhileAcquiringIsIgnoredAndSingleCommitWins() = runBlocking {
@@ -290,20 +334,23 @@ class CaptureRuntimeTest {
         val release = CompletableDeferred<CapturePair>()
         var captures = 0
         var commits = 0
+        var feedback = 0
         val first = launch {
             transaction.execute(
                 acquire = { captures++; entered.complete(Unit); release.await() },
                 validate = { it },
-                commit = { commits++; fakeEntry() }
+                commit = { commits++; fakeEntry() },
+                onCommitted = { feedback++ }
             )
         }
         entered.await()
-        val repeated = transaction.execute({ captures++; pair() }, { it }, { commits++; fakeEntry() })
+        val repeated = transaction.execute({ captures++; pair() }, { it }, { commits++; fakeEntry() }, { feedback++ })
         assertNull(repeated)
         release.complete(pair())
         first.join()
         assertEquals(1, captures)
         assertEquals(1, commits)
+        assertEquals(1, feedback)
     }
 
     private fun failureCode(block: () -> Unit): Code? = (runCatching(block).exceptionOrNull() as? CaptureException)?.event?.code

@@ -97,15 +97,28 @@ internal object UsbResumePolicy {
     const val PERMISSION_CALLBACK_TIMEOUT_MILLIS = 15_000L
     const val CAMERA_OPEN_TIMEOUT_MILLIS = 10_000L
     const val FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
+    const val MAX_AUTOMATIC_FRAME_RECOVERIES = 2
+
+    fun mayRetryFirstFrame(attempts: Int): Boolean = attempts in 0 until MAX_AUTOMATIC_FRAME_RECOVERIES
 
     fun shouldRetry(cameraPresent: Boolean, cameraOpened: Boolean, firstFrameReceived: Boolean,
-        connectionAgeMillis: Long, permissionAgeMillis: Long?): Boolean {
+        connectionAgeMillis: Long, permissionAgeMillis: Long?, permissionGranted: Boolean = false): Boolean {
         if (firstFrameReceived) return false
+        // Android can grant USB permission while AUSBC's permission broadcast is missed during
+        // activity launch/chooser handoff. On resume, retry immediately when permission is real.
+        if (permissionGranted && (!cameraPresent || permissionAgeMillis != null)) return true
         if (permissionAgeMillis != null) return permissionAgeMillis >= PERMISSION_CALLBACK_TIMEOUT_MILLIS
         if (!cameraPresent) return true
         return if (cameraOpened) connectionAgeMillis >= FIRST_FRAME_TIMEOUT_MILLIS
         else connectionAgeMillis >= CAMERA_OPEN_TIMEOUT_MILLIS
     }
+}
+
+/** Retains Activity foreground transitions that can arrive before asynchronous source startup. */
+internal class ForegroundLifecycleState {
+    @Volatile private var foreground = false
+    fun update(isForeground: Boolean) { foreground = isForeground }
+    fun shouldResumeAfterSourceAttach(): Boolean = foreground
 }
 
 internal data class UvcFirstFrame(val encoding: String, val width: Int, val height: Int,
@@ -133,12 +146,16 @@ internal suspend fun <T> withCameraDeadline(timeoutMillis: Long, operation: Stri
     catch (timeout: TimeoutCancellationException) { throw CameraOperationTimeoutException(operation, timeoutMillis) }
 
 internal object CameraStillPayload {
-    fun validate(bytes: ByteArray, imageWidth: Int, imageHeight: Int, decodedWidth: Int, decodedHeight: Int): ByteArray {
+    fun validate(bytes: ByteArray, imageWidth: Int, imageHeight: Int, decodedWidth: Int, decodedHeight: Int,
+        expectedWidth: Int = RGB_STILL_WIDTH, expectedHeight: Int = RGB_STILL_HEIGHT): ByteArray {
         require(bytes.size > 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
             "ImageCapture JPEG payload is malformed"
         }
         require(imageWidth > 0 && imageHeight > 0 && decodedWidth == imageWidth && decodedHeight == imageHeight) {
             "ImageCapture dimensions do not match JPEG payload"
+        }
+        require(imageWidth == expectedWidth && imageHeight == expectedHeight) {
+            "ImageCapture returned ${imageWidth}x${imageHeight}; requested ${expectedWidth}x${expectedHeight} for E8 pairing"
         }
         return bytes.copyOf()
     }
@@ -240,12 +257,15 @@ internal class PairedCaptureTransaction {
     suspend fun execute(
         acquire: suspend () -> CapturePair,
         validate: (CapturePair) -> CapturePair,
-        commit: suspend (CapturePair) -> MediaEntry
+        commit: suspend (CapturePair) -> MediaEntry,
+        onCommitted: (MediaEntry) -> Unit = {}
     ): MediaEntry? {
         if (!active.compareAndSet(false, true)) return null
         try {
             val pair = validate(acquire())
-            return commit(pair)
+            val entry = commit(pair)
+            runCatching { onCommitted(entry) }
+            return entry
         } finally {
             active.set(false)
         }
