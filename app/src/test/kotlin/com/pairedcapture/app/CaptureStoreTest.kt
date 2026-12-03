@@ -4,6 +4,7 @@ import com.streaming.capture.api.*
 import java.io.File
 import java.time.Instant
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,6 +39,20 @@ class CaptureStoreTest {
         }.exceptionOrNull()
 
         assertTrue(failure is CaptureException)
+        assertTrue(store.recoverAndList().isEmpty())
+        assertFalse(root.listFiles().orEmpty().any { !it.name.startsWith(".") })
+    }
+
+    @Test fun cancellationBeforeAtomicCommitRemovesStagedPair() = runBlocking {
+        val root = File(temporary.root, "cancelled")
+        val store = CaptureStore(root)
+        val failure = runCatching {
+            store.save(pair(), SourceMode.USB, StudyMetadata("", null, null), false) {
+                throw CancellationException("cancel before commit")
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException)
         assertTrue(store.recoverAndList().isEmpty())
         assertFalse(root.listFiles().orEmpty().any { !it.name.startsWith(".") })
     }

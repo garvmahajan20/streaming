@@ -10,7 +10,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.streaming.capture.api.*
 import java.io.File
-import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +45,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private val diagnostics = Diagnostics()
     private val feeds = mapOf(Feed.THERMAL to Monitor(), Feed.VISIBLE to Monitor())
     private val window = PairWindow()
+    private val captureTransaction = PairedCaptureTransaction()
     private var current: E8State = E8State(if (BuildConfig.DEBUG) SourceMode.SIMULATED else SourceMode.USB)
     private lateinit var source: E8Source
     private var sourceJobs: List<Job> = emptyList()
@@ -203,11 +203,12 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             try {
                 // Each concrete source owns acquisition; USB always combines an eligible UVC frame
                 // with a genuine CameraX ImageCapture still.
-                val candidate = source.capturePair()
-                val pair = validatePair(candidate, session)
-                lastPair = pair
-                val entry = store.save(pair, mode, study, failSecond) { requireSession(session) }
-                images = listOf(entry) + images
+                val entry = captureTransaction.execute(
+                    acquire = { source.capturePair() },
+                    validate = { candidate -> validatePair(candidate, session).also { lastPair = it } },
+                    commit = { pair -> store.save(pair, mode, study, failSecond) { requireSession(session) } }
+                )
+                if (entry != null) images = listOf(entry) + images
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CaptureException) {
@@ -348,32 +349,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
 
     private fun validatePair(pair: CapturePair, session: String): CapturePair {
         requireSession(session)
-        val time = now()
-        val thermalAge = pair.thermal.timing.ageAt(time)
-        val visibleAge = pair.visible.timing.ageAt(time)
-        val offset = if (thermalAge != null && visibleAge != null) abs(thermalAge - visibleAge) else null
-        val code = when {
-            pair.session != session || pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE ||
-                (current.mode == SourceMode.USB && pair.thermal.sourceIdentity != PhysicalSourceId.FLIR_E8_THERMAL_UVC) ||
-                (current.mode == SourceMode.USB && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB) ||
-                (current.mode == SourceMode.USB && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD) ||
-                (current.mode == SourceMode.USB && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL) ||
-                pair.captureRequestId.isBlank() ||
-                pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
-                thermalAge == null || visibleAge == null ||
-                thermalAge > MAX_AGE_NANOS || visibleAge > MAX_AGE_NANOS -> Code.PAIR_UNAVAILABLE
-            pair.method == PairMethod.NEAREST_FRESH && offset != null && offset > MAX_OFFSET_NANOS ->
-                Code.PAIR_TOO_FAR_APART
-            else -> null
-        }
-        if (code != null) {
-            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, code, session, null, assessment().detail()))
-        }
-        return pair.copy(
-            differenceNanos = if (pair.method == PairMethod.NEAREST_FRESH) offset else pair.differenceNanos ?: offset,
-            thermalAgeNanos = thermalAge,
-            visibleAgeNanos = visibleAge
-        )
+        return PairedCaptureValidation.validate(pair, session, current.mode, now())
     }
 
     private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming, preferRecent = true)

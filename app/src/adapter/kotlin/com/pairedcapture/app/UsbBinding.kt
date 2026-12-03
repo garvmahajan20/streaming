@@ -30,7 +30,15 @@ internal fun createUsbSource(context: Context): E8Source = AusbcE8Source(context
 /** AUSBC is the sole USB owner: it handles discovery, permission, UVC negotiation and native streaming. */
 private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, PhoneCameraSession, SourceShutdown {
     private val appContext = context.applicationContext
-    private val phone = PhoneCameraRgbSource(appContext)
+    private val lastPhoneAnalysisFailure = AtomicLong(0L)
+    private val phone = PhoneCameraRgbSource(appContext) { error ->
+        val now = SystemClock.elapsedRealtime()
+        val previous = lastPhoneAnalysisFailure.get()
+        if (now - previous >= 5_000 && lastPhoneAnalysisFailure.compareAndSet(previous, now)) {
+            emit(Stage.STREAMING, Code.FRAME_FORMAT_UNSUPPORTED,
+                "CameraX analysis frame rejected: ${error.message ?: error.javaClass.simpleName}", Feed.VISIBLE)
+        }
+    }
     private val mutableState = MutableStateFlow(E8State(SourceMode.USB, usb = UsbInfo(adapter = "AUSBC / libuvc")))
     override val state = mutableState.asStateFlow()
     private val diagnostics = MutableSharedFlow<DiagnosticEvent>(extraBufferCapacity = 32)
@@ -45,6 +53,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     override val thermalPreview = thermalFrames.asSharedFlow()
     override val visiblePreview = visibleFrames
     private val generation = AtomicLong(0L)
+    private val callbackGate = UvcCallbackGate()
     private val sequence = AtomicLong(0L)
     @Volatile private var session: String? = null
     @Volatile private var latestThermal: PreviewFrame? = null
@@ -60,6 +69,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             when (code) {
                 ICameraStateCallBack.State.OPENED -> {
                     opened = true
+                    callbackGate.opened(session, generation.get())
                     openedSignal.complete(true)
                     val request = self.getCameraRequest()
                     val sizes = self.getAllPreviewSizes().map { "UVC supported size ${it.width}x${it.height}" }
@@ -68,9 +78,13 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                         observedModes = listOf("AUSBC callback NV21 ${request?.previewWidth}x${request?.previewHeight}; requested UVC MJPEG") + sizes
                     ))
                 }
-                ICameraStateCallBack.State.CLOSED -> opened = false
+                ICameraStateCallBack.State.CLOSED -> {
+                    opened = false
+                    callbackGate.stopped(session, generation.get())
+                }
                 ICameraStateCallBack.State.ERROR -> {
                     opened = false
+                    callbackGate.stopped(session, generation.get())
                     openedSignal.complete(false)
                     emit(Stage.START, Code.STREAM_START_FAILED, msg ?: "AUSBC camera open failed")
                 }
@@ -92,6 +106,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 camera = null
                 activeDeviceId = null
                 opened = false
+                callbackGate.invalidate()
                 latestThermal = null
                 emit(Stage.DISCONNECTED, Code.USB_DISCONNECTED, "UVC device detached")
                 publishState(Stage.DISCONNECTED, session = null, capabilities = Capabilities())
@@ -134,7 +149,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     private fun createThermalCallback(callbackGeneration: Long, callbackSession: String?): IPreviewDataCallBack = object : IPreviewDataCallBack {
         override fun onPreviewData(data: ByteArray?, width: Int, height: Int, format: IPreviewDataCallBack.DataFormat) {
             val activeSession = callbackSession ?: return
-            if (stopped || !opened || session != activeSession || generation.get() != callbackGeneration) return
+            if (stopped || !callbackGate.accepts(activeSession, callbackGeneration) || session != activeSession) return
             if (width <= 0 || height <= 0 || data == null || data.isEmpty()) {
                 emit(Stage.STREAMING, Code.FRAME_FORMAT_UNSUPPORTED, "AUSBC returned an empty or dimensionless callback frame")
                 return
@@ -164,7 +179,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         stopped = false
         val activeSession = "capture-${UUID.randomUUID()}"
         session = activeSession
-        generation.incrementAndGet()
+        val activeGeneration = generation.incrementAndGet()
+        callbackGate.begin(activeSession, activeGeneration)
         latestThermal = null
         thermalProvenanceReported = false
         opened = false
@@ -223,6 +239,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     override suspend fun disconnect() {
         stopped = true
         generation.incrementAndGet()
+        callbackGate.invalidate()
         session = null
         latestThermal = null
         phone.stop()
@@ -247,8 +264,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         mutableState.value = E8State(SourceMode.USB, stage, session, capabilities, usb.copy(permission = permission))
     }
 
-    private fun emit(stage: Stage, code: Code, detail: String) {
-        diagnostics.tryEmit(DiagnosticEvent(stage, code, session, null, detail, Feed.THERMAL))
+    private fun emit(stage: Stage, code: Code, detail: String, feed: Feed = Feed.THERMAL) {
+        diagnostics.tryEmit(DiagnosticEvent(stage, code, session, null, detail, feed))
     }
 
     private fun captureError(code: Code, message: String) = CaptureException(
