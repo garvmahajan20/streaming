@@ -139,6 +139,37 @@ class CaptureRuntimeTest {
         assertEquals("java.lang.TimeoutException", json.getJSONObject(1).getJSONArray("exceptionFrames").getString(0))
     }
 
+    @Test fun batteryDiagnosticSeparatesUnavailableTelemetryFromUserObservationAndStreamEvidence() {
+        val telemetry = E8PowerDiagnostics.telemetryUnavailable()
+        assertEquals("SKIPPED", telemetry.status)
+        assertTrue(telemetry.detail.contains("cannot establish low battery"))
+
+        val noFrames = E8PowerDiagnostics.streamEvidence("Granted", 7, Stage.OPEN, 0, null)
+        assertEquals("FAIL", noFrames.status)
+        assertTrue(noFrames.detail.contains("battery cause is unconfirmed"))
+        val streaming = E8PowerDiagnostics.streamEvidence("Granted", 7, Stage.STREAMING, 12, 25_000_000)
+        assertEquals("PASS", streaming.status)
+        assertTrue(streaming.detail.contains("does not report battery health"))
+
+        val lowWhileStopped = E8PowerDiagnostics.userObservation(E8BatteryLevelObserved.LOW,
+            E8ChargingObserved.CHARGING_FROM_PHONE, "Granted", 7, Stage.OPEN, 0, null)
+        assertEquals("SKIPPED", lowWhileStopped.status)
+        assertTrue(lowWhileStopped.detail.contains("battery=LOW"))
+        assertTrue(lowWhileStopped.detail.contains("charging=CHARGING_FROM_PHONE"))
+        assertTrue(lowWhileStopped.detail.contains("plausible, not proven"))
+
+        val lowWhileStreaming = E8PowerDiagnostics.userObservation(E8BatteryLevelObserved.LOW,
+            E8ChargingObserved.CHARGING_FROM_PHONE, "Granted", 7, Stage.STREAMING, 12, 25_000_000)
+        assertTrue(lowWhileStreaming.detail.contains("UVC frames were received"))
+        assertTrue(lowWhileStreaming.detail.contains("has not been shown to stop this stream"))
+        assertFalse(lowWhileStreaming.detail.contains("interruption is plausible"))
+
+        val json = preflightChecksJson(listOf(telemetry, noFrames, lowWhileStopped))
+        assertEquals("e8BatteryTelemetry", json.getJSONObject(0).getString("name"))
+        assertEquals("SKIPPED", json.getJSONObject(0).getString("status"))
+        assertTrue(json.getJSONObject(2).getString("detail").contains("validUvcFrames=0"))
+    }
+
     @Test fun cameraPermissionGateAndStillPayloadValidationRejectInvalidResults() {
         CameraPermission.require(true)
         assertTrue(runCatching { CameraPermission.require(false) }.exceptionOrNull() is SecurityException)

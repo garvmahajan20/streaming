@@ -34,6 +34,52 @@ internal data class PreflightCheck(
     val status get() = if (skipped) "SKIPPED" else if (passed) "PASS" else "FAIL"
 }
 
+internal enum class E8BatteryLevelObserved { LOW, NORMAL, UNKNOWN }
+internal enum class E8ChargingObserved { CHARGING_FROM_PHONE, NOT_CHARGING, UNKNOWN }
+
+/** The Android UVC/USB APIs in this app do not expose E8 battery telemetry. */
+internal object E8PowerDiagnostics {
+    fun telemetryUnavailable() = PreflightCheck(
+        name = "e8BatteryTelemetry",
+        passed = false,
+        skipped = true,
+        detail = "Not readable through this app's Android USB-host/UVC interface. Check the E8 battery icon directly; a missing UVC frame cannot establish low battery."
+    )
+
+    fun streamEvidence(permission: String?, selectedDeviceId: Int?, stage: Stage,
+        validUvcFrames: Long, latestFrameAgeNanos: Long?): PreflightCheck = PreflightCheck(
+        name = "e8PowerAndStreamEvidence",
+        passed = validUvcFrames > 0,
+        detail = "USB permission=${permission ?: "unknown"}; selectedDeviceId=${selectedDeviceId ?: "unknown"}; " +
+            "appStage=$stage; validUvcFrames=$validUvcFrames; latestFrameAgeNanos=${latestFrameAgeNanos ?: "unknown"}. " +
+            if (validUvcFrames > 0) "UVC delivery is evidenced; this does not report battery health."
+            else "No valid UVC frame was observed. Power, camera, cable, USB transport, or app streaming failure remain possible; battery cause is unconfirmed."
+    )
+
+    fun userObservation(level: E8BatteryLevelObserved, charging: E8ChargingObserved,
+        permission: String?, selectedDeviceId: Int?, stage: Stage, validUvcFrames: Long,
+        latestFrameAgeNanos: Long?): PreflightCheck {
+        val interpretation = when {
+            level == E8BatteryLevelObserved.LOW && validUvcFrames == 0L ->
+                "Low battery was observed while no UVC frames were received; a power-related interruption is plausible, not proven."
+            level == E8BatteryLevelObserved.LOW ->
+                "Low battery was observed, but UVC frames were received; low battery has not been shown to stop this stream."
+            level == E8BatteryLevelObserved.NORMAL && validUvcFrames == 0L ->
+                "Battery was reported normal while no UVC frames were received; low battery was not observed, but other power, USB, camera, or app causes remain possible."
+            else -> "Observation is inconclusive; the E8 battery value is not available to the app over UVC."
+        }
+        return PreflightCheck(
+            name = "e8PowerUserObservation",
+            passed = false,
+            skipped = true,
+            detail = "Manual observation from E8 display (not device telemetry): battery=${level.name}; " +
+                "charging=${charging.name}; USB permission=${permission ?: "unknown"}; " +
+                "selectedDeviceId=${selectedDeviceId ?: "unknown"}; appStage=$stage; validUvcFrames=$validUvcFrames; " +
+                "latestFrameAgeNanos=${latestFrameAgeNanos ?: "unknown"}. $interpretation"
+        )
+    }
+}
+
 internal fun preflightChecksJson(checks: List<PreflightCheck>): JSONArray = JSONArray(checks.map { check ->
     JSONObject().apply {
         put("name", check.name)

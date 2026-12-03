@@ -200,7 +200,8 @@ private fun CaptureApp(model: CaptureViewModel) {
                     if (entry != null) MediaDetail(entry, model, onBack = { selected = null })
                     else MediaList(ui.entries, clearMedia = model::clearMedia) { selected = it.id }
                 }
-                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing, model::runHardwarePreflight,
+                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing,
+                    ui.mode == SourceMode.USB, model::runHardwarePreflight, model::recordE8BatteryObservation,
                     copy = {
                         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         manager.setPrimaryClip(ClipData.newPlainText("E8 diagnostics", ui.report.summary()))
@@ -526,8 +527,12 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage, repo
 }
 
 @Composable
-private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolean, changing: Boolean, runPreflight: () -> Unit,
+private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolean, changing: Boolean, usbMode: Boolean,
+    runPreflight: () -> Unit, recordBattery: (E8BatteryLevelObserved, E8ChargingObserved) -> Unit,
     copy: () -> Unit, export: () -> Unit) {
+    var showBatteryDialog by remember { mutableStateOf(false) }
+    var batteryLevel by remember { mutableStateOf(E8BatteryLevelObserved.UNKNOWN) }
+    var charging by remember { mutableStateOf(E8ChargingObserved.UNKNOWN) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -540,6 +545,10 @@ private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolea
                 OutlinedButton(onClick = runPreflight, enabled = !preflightRunning && !changing, modifier = Modifier.fillMaxWidth()) {
                     Text(if (preflightRunning) "Preflight running…" else "Run hardware preflight")
                 }
+                Text("E8 battery level is not exposed to the app over USB. Check the camera’s own battery icon, then record what it shows.",
+                    color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { showBatteryDialog = true }, enabled = usbMode && !changing,
+                    modifier = Modifier.fillMaxWidth()) { Text("Record E8 battery / charging state") }
             }
         }
         if (report.preflightChecks.isNotEmpty()) {
@@ -565,6 +574,43 @@ private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolea
                     "${item.elapsedNanos.millis()} · ${item.detail()}")
         }
     }
+    if (showBatteryDialog) AlertDialog(
+        onDismissRequest = { showBatteryDialog = false },
+        title = { Text("Observed on E8 display") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Battery level")
+                E8BatteryLevelObserved.entries.forEach { option ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = batteryLevel == option, onClick = { batteryLevel = option })
+                        Text(when (option) {
+                            E8BatteryLevelObserved.LOW -> "Low"
+                            E8BatteryLevelObserved.NORMAL -> "Normal"
+                            E8BatteryLevelObserved.UNKNOWN -> "Not sure"
+                        })
+                    }
+                }
+                Text("Charging indication")
+                E8ChargingObserved.entries.forEach { option ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = charging == option, onClick = { charging = option })
+                        Text(when (option) {
+                            E8ChargingObserved.CHARGING_FROM_PHONE -> "Charging from phone"
+                            E8ChargingObserved.NOT_CHARGING -> "Not charging"
+                            E8ChargingObserved.UNKNOWN -> "Not sure"
+                        })
+                    }
+                }
+                Text("This records your observation with USB permission and UVC frame status; it does not read or infer battery telemetry.",
+                    color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = {
+            recordBattery(batteryLevel, charging)
+            showBatteryDialog = false
+        }) { Text("Record") } },
+        dismissButton = { TextButton(onClick = { showBatteryDialog = false }) { Text("Cancel") } }
+    )
 }
 
 @Composable

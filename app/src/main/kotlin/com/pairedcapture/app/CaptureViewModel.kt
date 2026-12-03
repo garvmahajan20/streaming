@@ -173,7 +173,13 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             try {
                 val checks = (attached as? DiagnosticPreflight)?.runDiagnosticPreflight()?.toMutableList()
                     ?: mutableListOf(PreflightCheck("hardwareSource", false, "Active source does not expose USB hardware preflight"))
-                if (current.mode == SourceMode.USB) checks.add(0, usbAttachIntentCheck.asPreflightCheck())
+                if (current.mode == SourceMode.USB) {
+                    checks.add(0, usbAttachIntentCheck.asPreflightCheck())
+                    val thermal = feeds.getValue(Feed.THERMAL)
+                    checks += E8PowerDiagnostics.telemetryUnavailable()
+                    checks += E8PowerDiagnostics.streamEvidence(current.usb.permission, current.usb.selectedDeviceId,
+                        current.stage, thermal.received, thermal.picture?.frame?.timing?.ageAt(now()))
+                }
                 checks += runPreflightCheck("storageWritable") {
                     withContext(Dispatchers.IO) {
                         store.preflightWritable()
@@ -204,6 +210,15 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
 
     fun onUsbAttachIntent(action: String?, device: android.hardware.usb.UsbDevice?) {
         usbAttachIntentCheck = UsbAttachIntentDetector.inspect(action, device?.deviceId, device?.vendorId, device?.productId)
+    }
+
+    fun recordE8BatteryObservation(level: E8BatteryLevelObserved, charging: E8ChargingObserved) {
+        if (current.mode != SourceMode.USB) return
+        val thermal = feeds.getValue(Feed.THERMAL)
+        diagnostics.recordPreflight(E8PowerDiagnostics.userObservation(level, charging,
+            current.usb.permission, current.usb.selectedDeviceId, current.stage, thermal.received,
+            thermal.picture?.frame?.timing?.ageAt(now())), current.session)
+        publish()
     }
 
     fun setFaults(faults: SimulationFaults) {
