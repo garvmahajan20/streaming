@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- VID/PID observed from the user's FLIR E8 USB diagnostics report. -->
+    <usb-device vendor-id="2507" product-id="4103" />
+</resources>

@@ -61,6 +61,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private var connectedAt = now()
     private var lastPairProblem: Code? = null
     private var currentFaults = SimulationFaults()
+    private var usbAttachIntentCheck = UsbAttachIntentDetector.inspect(null, null, null, null)
     private val mutableUi = MutableStateFlow(snapshot())
     val ui = mutableUi.asStateFlow()
 
@@ -162,6 +163,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             try {
                 val checks = (attached as? DiagnosticPreflight)?.runDiagnosticPreflight()?.toMutableList()
                     ?: mutableListOf(PreflightCheck("hardwareSource", false, "Active source does not expose USB hardware preflight"))
+                if (current.mode == SourceMode.USB) checks.add(0, usbAttachIntentCheck.asPreflightCheck())
                 checks += runPreflightCheck("storageWritable") {
                     withContext(Dispatchers.IO) {
                         store.preflightWritable()
@@ -188,6 +190,10 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         }
         busy?.start()
         publish()
+    }
+
+    fun onUsbAttachIntent(action: String?, device: android.hardware.usb.UsbDevice?) {
+        usbAttachIntentCheck = UsbAttachIntentDetector.inspect(action, device?.deviceId, device?.vendorId, device?.productId)
     }
 
     fun setFaults(faults: SimulationFaults) {

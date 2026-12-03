@@ -7,6 +7,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -57,12 +59,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        captureModel.onUsbAttachIntent(intent?.action, intent?.usbDevice())
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = palette) { CaptureApp(captureModel) }
         }
     }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureModel.onUsbAttachIntent(intent.action, intent.usbDevice())
+    }
 }
+
+@Suppress("DEPRECATION")
+private fun android.content.Intent.usbDevice(): UsbDevice? =
+    getParcelableExtra(UsbManager.EXTRA_DEVICE) as? UsbDevice
 
 private val palette = darkColorScheme(
     primary = Color(0xFF80E2D1), onPrimary = Color(0xFF00382F),
