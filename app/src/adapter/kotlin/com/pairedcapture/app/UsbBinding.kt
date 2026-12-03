@@ -392,6 +392,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
     }
 
+    override suspend fun focus(frame: PreviewFrame, x: Float, y: Float) = phone.focus(frame, x, y)
+
     override suspend fun stopPhoneCamera() {
         phonePreviewTimeout?.let(connectionHandler::removeCallbacks)
         phonePreviewTimeout = null

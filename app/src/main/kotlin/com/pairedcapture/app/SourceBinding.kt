@@ -7,6 +7,7 @@ internal val DEFAULT_SOURCE_MODE = SourceMode.USB
 
 internal interface PhoneCameraSession {
     suspend fun startPhoneCamera(sessionId: String)
+    suspend fun focus(frame: PreviewFrame, x: Float, y: Float)
     suspend fun stopPhoneCamera()
 }
 

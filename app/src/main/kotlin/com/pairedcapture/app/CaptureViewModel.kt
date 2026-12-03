@@ -199,6 +199,21 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         publish()
     }
 
+    suspend fun focusPhone(frame: PreviewFrame, x: Float, y: Float): String {
+        val camera = sourceOrNull() as? PhoneCameraSession ?: return "Rear camera unavailable"
+        return try {
+            camera.focus(frame, x, y)
+            "Focused"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val detail = e.message ?: e.javaClass.simpleName
+            record(DiagnosticEvent(Stage.STREAMING, Code.UNEXPECTED_FAILURE, frame.session, null,
+                "Rear RGB tap-to-focus: $detail", Feed.VISIBLE).withTrace(e), show = false)
+            detail
+        }
+    }
+
     fun cameraPermissionGranted(granted: Boolean) {
         val active = sourceOrNull() ?: return
         if (!granted) {

@@ -232,7 +232,8 @@ private fun CaptureScreen(
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val pane: @Composable (Modifier, Feed, Picture?, Boolean) -> Unit = { modifier, feed, picture, stale ->
             val sourceLabel = if (ui.mode == SourceMode.USB && feed == Feed.VISIBLE) "Android phone rear RGB" else "$fixtureLabel ${feed.label()}"
-            PreviewPane(modifier, sourceLabel, picture, stale) {
+            val phoneRgb = ui.mode == SourceMode.USB && feed == Feed.VISIBLE
+            PreviewPane(modifier, sourceLabel, picture, stale, if (phoneRgb) model::focusPhone else null) {
                 model.displayed(feed, it.frame.session, it.frame.sequence)
             }
         }
@@ -346,7 +347,8 @@ private fun CaptureScreen(
 }
 
 @Composable
-private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, stale: Boolean, onDisplay: (Picture) -> Unit) {
+private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, stale: Boolean,
+    focus: (suspend (PreviewFrame, Float, Float) -> String)?, onDisplay: (Picture) -> Unit) {
     Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
             if (picture == null) {
                 Text("Waiting for frame", style = MaterialTheme.typography.bodySmall, color = palette.onSurfaceVariant)
@@ -366,6 +368,11 @@ private fun PreviewPane(modifier: Modifier, title: String, picture: Picture?, st
                     drawContent()
                     reportDisplay()
                 }, contentScale = ContentScale.Crop)
+                if (focus != null && !stale) {
+                    key(picture.frame.session, picture.frame.sourceGeneration, picture.frame.format) {
+                        PhoneFocusOverlay(picture.frame, bitmap.width, bitmap.height, focus)
+                    }
+                }
                 if (stale) {
                     Surface(Modifier.align(Alignment.BottomStart).padding(6.dp),
                         color = palette.surfaceVariant, shape = RoundedCornerShape(6.dp)) {
