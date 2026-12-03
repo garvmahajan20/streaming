@@ -185,7 +185,7 @@ private fun CaptureApp(model: CaptureViewModel) {
                     if (entry != null) MediaDetail(entry, onBack = { selected = null })
                     else MediaList(ui.entries) { selected = it.id }
                 }
-                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report,
+                Page.DIAGNOSTICS -> DiagnosticsScreen(ui.report, ui.capturing, ui.changing, model::runHardwarePreflight,
                     copy = {
                         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         manager.setPrimaryClip(ClipData.newPlainText("E8 diagnostics", ui.report.summary()))
@@ -460,14 +460,28 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage) {
 }
 
 @Composable
-private fun DiagnosticsScreen(report: DiagnosticReport, copy: () -> Unit, export: () -> Unit) {
+private fun DiagnosticsScreen(report: DiagnosticReport, preflightRunning: Boolean, changing: Boolean, runPreflight: () -> Unit,
+    copy: () -> Unit, export: () -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Text("Diagnostics", style = MaterialTheme.typography.headlineSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = copy) { Text("Copy summary") }
-                Button(onClick = export) { Text("Export report") }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = copy) { Text("Copy summary") }
+                    Button(onClick = export) { Text("Export report") }
+                }
+                OutlinedButton(onClick = runPreflight, enabled = !preflightRunning && !changing, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (preflightRunning) "Preflight running…" else "Run hardware preflight")
+                }
+            }
+        }
+        if (report.preflightChecks.isNotEmpty()) {
+            item { Text("Hardware preflight", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+            items(report.preflightChecks) { check ->
+                DiagnosticCard("${if (check.passed) "PASS" else "FAIL"} · ${check.name}",
+                    "${check.at}\n${check.detail}" +
+                        if (check.exceptionFrames.isEmpty()) "" else "\n${check.exceptionFrames.joinToString("\n")}")
             }
         }
         item { DiagnosticCard("Connection", report.identity) }

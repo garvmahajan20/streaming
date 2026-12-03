@@ -2,6 +2,7 @@ package com.pairedcapture.app
 
 import com.streaming.capture.api.*
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.UUID
@@ -16,7 +17,9 @@ internal data class SavedImage(
     val format: ImageFormat,
     val mode: String,
     val sourceIdentity: PhysicalSourceId = PhysicalSourceId.UNKNOWN,
-    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL
+    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL,
+    val sourceGeneration: Long = 0L,
+    val sourceSessionId: String? = null
 )
 internal data class MediaEntry(
     val id: String,
@@ -27,6 +30,20 @@ internal data class MediaEntry(
 )
 
 internal class CaptureStore(private val root: File) {
+    fun preflightWritable() {
+        check(root.isDirectory || root.mkdirs()) { "Capture directory is not writable" }
+        val probe = File(root, ".preflight-${UUID.randomUUID()}")
+        try {
+            FileOutputStream(probe).use { stream ->
+                stream.write(byteArrayOf(0x45, 0x38, 0x50, 0x46))
+                stream.fd.sync()
+            }
+            check(probe.length() == 4L) { "Capture directory write verification failed" }
+        } finally {
+            probe.delete()
+        }
+    }
+
     fun recoverAndList(): List<MediaEntry> {
         root.mkdirs()
         root.listFiles()?.filter { it.name.startsWith(".pending-") }?.forEach { it.deleteRecursively() }
@@ -120,8 +137,10 @@ internal class CaptureStore(private val root: File) {
                 if (key == "visible") PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB else PhysicalSourceId.FLIR_E8_THERMAL_UVC)
             val acquisition = runCatching { AcquisitionType.valueOf(obj.optString("acquisitionType")) }
                 .getOrDefault(AcquisitionType.IMPORTED_ORIGINAL)
+            val sourceSession = if (obj.has("sessionId") && !obj.isNull("sessionId")) obj.getString("sessionId") else null
             return SavedImage(file, ImageFormat(obj.getString("encoding"), obj.getInt("width"),
-                obj.getInt("height"), obj.getInt("orientationDegrees")), obj.getString("cameraMode"), identity, acquisition)
+                obj.getInt("height"), obj.getInt("orientationDegrees")), obj.getString("cameraMode"), identity, acquisition,
+                obj.optLong("sourceGeneration", 0L), sourceSession)
         }
         if (!manifest.isNull("cameraContainer")) {
             check(File(directory, safeName(manifest.getString("cameraContainer"))).isFile)
@@ -135,6 +154,8 @@ internal class CaptureStore(private val root: File) {
         put("source", source.name)
         put("sourceIdentity", sourceIdentity.name)
         put("acquisitionType", acquisitionType.name)
+        put("sourceGeneration", sourceGeneration)
+        put("sessionId", sessionId ?: JSONObject.NULL)
         put("encoding", format.encoding)
         put("width", format.width)
         put("height", format.height)

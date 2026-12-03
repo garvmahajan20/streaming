@@ -3,10 +3,13 @@ package com.pairedcapture.app
 import com.streaming.capture.api.*
 import android.os.SystemClock
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 /** Session/generation fence shared by USB callback lifecycle events. */
 internal class UvcCallbackGate {
@@ -40,6 +43,79 @@ internal class UvcCallbackGate {
     private fun matches(sessionId: String?, sourceGeneration: Long) =
         sessionId != null && session == sessionId && generation == sourceGeneration
 }
+
+internal data class UvcDeviceCandidate(val deviceId: Int, val vendorId: Int, val productId: Int,
+    val hasVideoInterface: Boolean) {
+    fun diagnosticLabel() = "deviceId=$deviceId VID=0x%04X PID=0x%04X".format(vendorId, productId)
+}
+
+internal sealed interface UvcSelection {
+    data class Selected(val candidate: UvcDeviceCandidate) : UvcSelection
+    data class Ambiguous(val candidates: List<UvcDeviceCandidate>) : UvcSelection
+    data class Missing(val reason: String) : UvcSelection
+}
+
+internal object UvcDeviceSelector {
+    fun select(candidates: List<UvcDeviceCandidate>, configuredVendor: Int, configuredProduct: Int): UvcSelection {
+        val video = candidates.distinctBy { it.deviceId }.filter { it.hasVideoInterface }
+        if (configuredVendor >= 0 || configuredProduct >= 0) {
+            val match = video.filter { (configuredVendor < 0 || it.vendorId == configuredVendor) &&
+                (configuredProduct < 0 || it.productId == configuredProduct) }
+            return when (match.size) {
+                1 -> UvcSelection.Selected(match.single())
+                0 -> UvcSelection.Missing("No UVC device matches configured FLIR VID/PID")
+                else -> UvcSelection.Ambiguous(match)
+            }
+        }
+        return when (video.size) {
+            0 -> UvcSelection.Missing("No UVC Video device detected")
+            1 -> UvcSelection.Selected(video.single())
+            else -> UvcSelection.Ambiguous(video)
+        }
+    }
+}
+
+internal class UsbCallbackDeduplicator {
+    private val permission = ConcurrentHashMap.newKeySet<Int>()
+    private val connecting = ConcurrentHashMap.newKeySet<Int>()
+
+    fun beginPermission(deviceId: Int): Boolean = permission.add(deviceId)
+    fun permissionResolved(deviceId: Int): Boolean = permission.remove(deviceId)
+    fun beginConnection(deviceId: Int): Boolean = connecting.add(deviceId)
+    fun finishConnection(deviceId: Int) { connecting.remove(deviceId) }
+    fun clear(deviceId: Int) {
+        permission.remove(deviceId)
+        connecting.remove(deviceId)
+    }
+    fun clearAll() {
+        permission.clear()
+        connecting.clear()
+    }
+}
+
+internal data class UvcFirstFrame(val encoding: String, val width: Int, val height: Int,
+    val byteCount: Int, val arrivalNanos: Long, val delayNanos: Long)
+
+internal class UvcStreamReadiness(private val sessionStartedNanos: Long) {
+    @Volatile var firstFrame: UvcFirstFrame? = null
+        private set
+
+    @Synchronized fun accept(encoding: String, width: Int, height: Int, bytes: ByteArray?, arrivalNanos: Long): UvcFirstFrame? {
+        if (encoding != "NV21" || width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 ||
+            bytes == null || bytes.size.toLong() != width.toLong() * height * 3 / 2) return null
+        val frame = UvcFirstFrame(encoding, width, height, bytes.size, arrivalNanos,
+            (arrivalNanos - sessionStartedNanos).coerceAtLeast(0L))
+        if (firstFrame == null) firstFrame = frame
+        return frame
+    }
+}
+
+internal class CameraOperationTimeoutException(operation: String, timeoutMillis: Long) :
+    Exception("$operation timed out after ${timeoutMillis} ms")
+
+internal suspend fun <T> withCameraDeadline(timeoutMillis: Long, operation: String, action: suspend () -> T): T =
+    try { withTimeout(timeoutMillis) { action() } }
+    catch (timeout: TimeoutCancellationException) { throw CameraOperationTimeoutException(operation, timeoutMillis) }
 
 internal object CameraStillPayload {
     fun validate(bytes: ByteArray, imageWidth: Int, imageHeight: Int, decodedWidth: Int, decodedHeight: Int): ByteArray {
@@ -113,6 +189,8 @@ internal object PairedCaptureValidation {
                 (mode == SourceMode.USB && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB) ||
                 (mode == SourceMode.USB && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD) ||
                 (mode == SourceMode.USB && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL) ||
+                (mode == SourceMode.USB && (pair.thermal.sessionId != expectedSession || pair.visible.sessionId != expectedSession)) ||
+                (mode == SourceMode.USB && (pair.thermal.sourceGeneration <= 0L || pair.visible.sourceGeneration <= 0L)) ||
                 pair.captureRequestId.isBlank() || pair.thermal.bytes.size == 0 || pair.visible.bytes.size == 0 ||
                 thermalAge == null || visibleAge == null || thermalAge > 600_000_000L || visibleAge > 600_000_000L ->
                 Code.PAIR_UNAVAILABLE

@@ -46,7 +46,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private val feeds = mapOf(Feed.THERMAL to Monitor(), Feed.VISIBLE to Monitor())
     private val window = PairWindow()
     private val captureTransaction = PairedCaptureTransaction()
-    private var current: E8State = E8State(if (BuildConfig.DEBUG) SourceMode.SIMULATED else SourceMode.USB)
+    private var current: E8State = E8State(DEFAULT_SOURCE_MODE)
     private lateinit var source: E8Source
     private var sourceJobs: List<Job> = emptyList()
     private var busy: Job? = null
@@ -105,11 +105,12 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     fun changeMode(mode: SourceMode) {
         if (changing || mode == current.mode || !ready || (!BuildConfig.DEBUG && mode != SourceMode.USB)) return
         changing = true
-        busy?.cancel()
+        val pendingOperation = busy
+        pendingOperation?.cancel()
         publish()
         viewModelScope.launch {
             try {
-                busy?.join()
+                pendingOperation?.join()
                 sourceJobs.forEach(Job::cancel)
                 if (::source.isInitialized) source.disconnect()
                 currentFaults = SimulationFaults()
@@ -151,6 +152,42 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 publish()
             }
         }
+    }
+
+    fun runHardwarePreflight() {
+        if (!ready || changing || busy != null || !::source.isInitialized) return
+        val attached = source
+        val reportSession = current.session
+        busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val checks = (attached as? DiagnosticPreflight)?.runDiagnosticPreflight()?.toMutableList()
+                    ?: mutableListOf(PreflightCheck("hardwareSource", false, "Active source does not expose USB hardware preflight"))
+                checks += runPreflightCheck("storageWritable") {
+                    withContext(Dispatchers.IO) {
+                        store.preflightWritable()
+                        "CaptureStore directory accepts a synced temporary probe; probe removed; no Media entry created"
+                    }
+                }
+                if (attached === source && current.session == reportSession) {
+                    checks.forEach { diagnostics.recordPreflight(it, reportSession) }
+                }
+            } catch (e: CancellationException) {
+                if (attached === source && current.session == reportSession) {
+                    diagnostics.recordPreflight(PreflightCheck("preflightCancelled", false,
+                        "Preflight was cancelled before all checks finished", e.stackTrace.take(16).map { it.toString() }),
+                        reportSession)
+                }
+                throw e
+            } catch (e: Exception) {
+                val failure = runPreflightCheck("preflightExecution") { throw e }
+                if (attached === source) diagnostics.recordPreflight(failure, reportSession)
+            } finally {
+                busy = null
+                publish()
+            }
+        }
+        busy?.start()
+        publish()
     }
 
     fun setFaults(faults: SimulationFaults) {
@@ -206,7 +243,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 val entry = captureTransaction.execute(
                     acquire = { source.capturePair() },
                     validate = { candidate -> validatePair(candidate, session).also { lastPair = it } },
-                    commit = { pair -> store.save(pair, mode, study, failSecond) { requireSession(session) } }
+                    commit = { pair -> store.save(pair, mode, study, failSecond) { requirePairCurrent(pair, session) } }
                 )
                 if (entry != null) images = listOf(entry) + images
             } catch (e: CancellationException) {
@@ -347,9 +384,20 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    private fun requirePairCurrent(pair: CapturePair, session: String) {
+        requireSession(session)
+        val guard = sourceOrNull() as? CapturePairCurrentness
+        if (guard != null && !guard.isCapturePairCurrent(pair)) {
+            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.SESSION_CHANGED, session, null,
+                "A source generation changed before atomic capture commit"))
+        }
+    }
+
     private fun validatePair(pair: CapturePair, session: String): CapturePair {
         requireSession(session)
-        return PairedCaptureValidation.validate(pair, session, current.mode, now())
+        val validated = PairedCaptureValidation.validate(pair, session, current.mode, now())
+        requirePairCurrent(validated, session)
+        return validated
     }
 
     private fun assessment() = window.assess(current.session, now(), currentFaults.separateTiming, preferRecent = true)

@@ -20,12 +20,12 @@ enum class SourceMode { SIMULATED, REPLAY, USB }
 enum class Stage { DISCONNECTED, ENUMERATION, PERMISSION, OPEN, CLAIM, NEGOTIATION, START, STREAMING, CAPTURE, STORAGE }
 enum class PairMethod { DEVICE_ASSOCIATED, NEAREST_FRESH }
 enum class Code {
-    USB_HOST_UNAVAILABLE, USB_NO_DEVICE, USB_DEVICE_UNRECOGNIZED, USB_PERMISSION_PENDING,
+    USB_HOST_UNAVAILABLE, USB_NO_DEVICE, USB_DEVICE_UNRECOGNIZED, USB_DEVICE_AMBIGUOUS, USB_PERMISSION_PENDING,
     USB_PERMISSION_DENIED, USB_PERMISSION_REQUEST_FAILED, USB_OPEN_FAILED, USB_CLAIM_FAILED, STREAM_MODE_UNAVAILABLE,
     STREAM_START_FAILED, STREAM_FIRST_FRAME_TIMEOUT, USB_DISCONNECTED, SESSION_CHANGED,
     FRAME_FORMAT_UNSUPPORTED, FRAME_DECODE_FAILED, STREAM_STALLED, PREVIEW_RENDER_FAILED,
     PAIR_UNAVAILABLE, PAIR_TOO_FAR_APART, CAPTURE_WRITE_FAILED, UNEXPECTED_FAILURE,
-    THERMAL_RENDERED_ONLY, MSX_MODE_ACTIVE, PHONE_CAMERA_PERMISSION_REQUIRED,
+    THERMAL_RENDERED_ONLY, UVC_FIRST_FRAME, MSX_MODE_ACTIVE, PHONE_CAMERA_PERMISSION_REQUIRED,
     PHONE_CAMERA_START_FAILED, PHONE_STILL_CAPTURE_FAILED
 }
 
@@ -42,7 +42,8 @@ data class UsbInfo(
     val interfaces: List<String> = emptyList(),
     val permission: String? = null,
     val adapter: String? = null,
-    val inventory: List<String>? = null
+    val inventory: List<String>? = null,
+    val selectedDeviceId: Int? = null
 )
 
 sealed interface E8State {
@@ -155,7 +156,9 @@ data class OriginalImage(
     val calibration: Map<String, String> = emptyMap(),
     val units: String? = null,
     val sourceIdentity: PhysicalSourceId = if (source == Feed.VISIBLE) PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB else PhysicalSourceId.FLIR_E8_THERMAL_UVC,
-    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL
+    val acquisitionType: AcquisitionType = AcquisitionType.IMPORTED_ORIGINAL,
+    val sourceGeneration: Long = 0L,
+    val sessionId: String? = null
 )
 
 data class CameraContainer(val filename: String, val bytes: OwnedBytes)
@@ -197,5 +200,5 @@ fun PreviewFrame.original(cameraMode: String, type: AcquisitionType = acquisitio
         else -> "bin"
     }
     return OriginalImage(pixels, feed, format, timing, "${feed.name.lowercase(java.util.Locale.ROOT)}.$extension", cameraMode,
-        sourceIdentity = sourceIdentity, acquisitionType = type)
+        sourceIdentity = sourceIdentity, acquisitionType = type, sourceGeneration = sourceGeneration, sessionId = session)
 }

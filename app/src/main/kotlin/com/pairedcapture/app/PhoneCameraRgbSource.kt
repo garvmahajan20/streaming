@@ -23,10 +23,12 @@ import com.streaming.capture.api.AcquisitionType
 import com.streaming.capture.api.Feed
 import com.streaming.capture.api.FrameTiming
 import com.streaming.capture.api.ImageFormat
+import com.streaming.capture.api.OriginalImage
 import com.streaming.capture.api.OwnedBytes
 import com.streaming.capture.api.PreviewFrame
 import com.streaming.capture.api.PhysicalSourceId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -39,6 +41,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal class CameraStillTimeoutException(message: String) : Exception(message)
+internal const val CAMERA_INIT_TIMEOUT_MILLIS = 15_000L
+internal const val CAMERA_STILL_TIMEOUT_MILLIS = 8_000L
 
 /**
  * Captures live RGB preview frames (ImageAnalysis) and genuine still photographs
@@ -75,28 +81,28 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
 
     suspend fun start(sessionId: String) {
         CameraPermission.require(hasCameraPermission())
-        lifecycleMutex.withLock {
-        if (activeSessionId == sessionId && imageCapture != null) return@withLock
-        stopInternal()
-        val activeGeneration = generation.incrementAndGet()
-        activeSessionId = sessionId
-        val provider = withContext(Dispatchers.Main) {
-            lifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
-            val future = ProcessCameraProvider.getInstance(appContext)
-            withContext(Dispatchers.IO) { future.get() }
-        }
-        cameraProvider = provider
+        withCameraDeadline(CAMERA_INIT_TIMEOUT_MILLIS, "CameraX initialization") {
+            lifecycleMutex.withLock {
+                if (activeSessionId == sessionId && imageCapture != null) return@withLock
+                stopInternal()
+                val activeGeneration = generation.incrementAndGet()
+                activeSessionId = sessionId
+                try {
+                    val provider = withContext(Dispatchers.Main.immediate) {
+                        lifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
+                        awaitCameraProvider()
+                    }
+                    cameraProvider = provider
 
-        val analysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .build()
+                    imageCapture = capture
 
-        val capture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .build()
-        imageCapture = capture
-
-        analysis.setAnalyzer(cameraExecutor) { image ->
+                    analysis.setAnalyzer(cameraExecutor) { image ->
             try {
                 val currentSession = activeSessionId
                 if (currentSession != null && SourceFrameEligibility.matches(currentSession, activeGeneration,
@@ -137,26 +143,51 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
             } finally {
                 image.close()
             }
-        }
+                    }
 
-        withContext(Dispatchers.Main) {
-            cameraProvider?.let { existing ->
-                existing.unbind(*boundUseCases.toTypedArray())
+                    withContext(Dispatchers.Main.immediate) {
+                        if (boundUseCases.isNotEmpty()) provider.unbind(*boundUseCases.toTypedArray())
+                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
+                        boundUseCases = listOf(analysis, capture)
+                    }
+                } catch (error: Throwable) {
+                    activeSessionId = null
+                    generation.incrementAndGet()
+                    imageCapture = null
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        cameraProvider?.let { existing ->
+                            if (boundUseCases.isNotEmpty()) existing.unbind(*boundUseCases.toTypedArray())
+                        }
+                        boundUseCases = emptyList()
+                        lifecycleOwner.registry.currentState = Lifecycle.State.CREATED
+                    }
+                    throw error
+                }
             }
-            provider.bindToLifecycle(
-                lifecycleOwner,
-                CameraSelector.DEFAULT_BACK_CAMERA,
-                analysis,
-                capture
-            )
-            boundUseCases = listOf(analysis, capture)
         }
+    }
+
+    private suspend fun awaitCameraProvider(): ProcessCameraProvider = suspendCancellableCoroutine { continuation ->
+        try {
+            val future = ProcessCameraProvider.getInstance(appContext)
+            future.addListener({
+                if (!continuation.isActive) return@addListener
+                try { continuation.resume(future.get()) }
+                catch (error: Exception) { continuation.resumeWithException(error) }
+            }, appContext.mainExecutor)
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
         }
     }
 
     fun isCurrent(frame: PreviewFrame): Boolean = SourceFrameEligibility.matches(frame.session,
         frame.sourceGeneration, activeSessionId, generation.get()) &&
         frame.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB
+
+    fun isCurrent(image: OriginalImage): Boolean = image.sessionId?.let {
+        SourceFrameEligibility.matches(it, image.sourceGeneration, activeSessionId, generation.get())
+    } == true &&
+        image.sourceIdentity == PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB
 
     suspend fun captureStillFrame(sessionId: String): PreviewFrame {
         val capture = imageCapture
@@ -195,9 +226,15 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
                 }
             )
         }
-        return requestCameraStill(sessionId, requestGeneration, requester,
-            currentSession = { activeSessionId }, currentGeneration = { generation.get() },
-            nextSequence = { sequence.incrementAndGet() })
+        return try {
+            withCameraDeadline(CAMERA_STILL_TIMEOUT_MILLIS, "CameraX ImageCapture") {
+                requestCameraStill(sessionId, requestGeneration, requester,
+                    currentSession = { activeSessionId }, currentGeneration = { generation.get() },
+                    nextSequence = { sequence.incrementAndGet() })
+            }
+        } catch (timeout: CameraOperationTimeoutException) {
+            throw CameraStillTimeoutException(timeout.message ?: "CameraX still capture timed out")
+        }
     }
 
     suspend fun stop() {
@@ -208,7 +245,7 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
         activeSessionId = null
         generation.incrementAndGet()
         imageCapture = null
-        withContext(Dispatchers.Main) {
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
             cameraProvider?.let { provider ->
                 if (boundUseCases.isNotEmpty()) provider.unbind(*boundUseCases.toTypedArray())
             }

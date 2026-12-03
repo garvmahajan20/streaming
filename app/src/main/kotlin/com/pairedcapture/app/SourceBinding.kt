@@ -3,12 +3,22 @@ package com.pairedcapture.app
 import android.content.Context
 import com.streaming.capture.api.*
 
+internal val DEFAULT_SOURCE_MODE = SourceMode.USB
+
 internal interface PhoneCameraSession {
     suspend fun startPhoneCamera(sessionId: String)
     suspend fun stopPhoneCamera()
 }
 
 internal interface SourceShutdown { fun shutdown() }
+
+internal interface DiagnosticPreflight {
+    suspend fun runDiagnosticPreflight(): List<PreflightCheck>
+}
+
+internal interface CapturePairCurrentness {
+    fun isCapturePairCurrent(pair: CapturePair): Boolean
+}
 
 internal class SourceBinding {
     fun create(context: Context, mode: SourceMode): E8Source = when (mode) {

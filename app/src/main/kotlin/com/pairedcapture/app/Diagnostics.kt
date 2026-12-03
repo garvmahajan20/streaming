@@ -7,6 +7,8 @@ import java.time.Instant
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 
 internal data class ReportEvent(
     val at: Instant,
@@ -20,6 +22,38 @@ internal data class ReportEvent(
     val exceptionFrames: List<String> = emptyList()
 ) {
     fun detail() = (listOfNotNull(result, reportedAt) + exceptionFrames).joinToString("\n")
+}
+internal data class PreflightCheck(
+    val name: String,
+    val passed: Boolean,
+    val detail: String,
+    val exceptionFrames: List<String> = emptyList(),
+    val at: Instant = Instant.now()
+)
+
+internal fun preflightChecksJson(checks: List<PreflightCheck>): JSONArray = JSONArray(checks.map { check ->
+    JSONObject().apply {
+        put("name", check.name)
+        put("passed", check.passed)
+        put("status", if (check.passed) "PASS" else "FAIL")
+        put("detail", check.detail)
+        put("at", check.at.toString())
+        put("exceptionFrames", JSONArray(check.exceptionFrames))
+    }
+})
+
+internal suspend fun runPreflightCheck(name: String, action: suspend () -> String): PreflightCheck = try {
+    PreflightCheck(name, true, action())
+} catch (timeout: TimeoutCancellationException) {
+    PreflightCheck(name, false, "Timed out: ${timeout.message ?: "preflight deadline exceeded"}",
+        listOf(timeout.javaClass.name) + timeout.stackTrace.take(16).map { it.toString() })
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (error: Exception) {
+    val frames = generateSequence<Throwable>(error) { it.cause }.take(6).flatMap { cause ->
+        sequenceOf(cause.javaClass.name) + cause.stackTrace.take(16).asSequence().map { it.toString() }
+    }.toList()
+    PreflightCheck(name, false, "${error.javaClass.simpleName}: ${error.message ?: "check failed"}", frames)
 }
 internal data class FeedStatus(
     val requested: String? = null,
@@ -49,7 +83,8 @@ internal data class DiagnosticReport(
     val pair: String,
     val method: PairMethod?,
     val firstFailure: ReportEvent?,
-    val events: List<ReportEvent>
+    val events: List<ReportEvent>,
+    val preflightChecks: List<PreflightCheck> = emptyList()
 ) {
     private val usb get() = state.usb
     private fun Int?.hex() = this?.let { "0x%04X".format(it) } ?: "unknown"
@@ -58,12 +93,15 @@ internal data class DiagnosticReport(
         "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
         "Mode: ${state.mode.label()} · Stage: ${state.stage} · Session: ${state.session ?: "unknown"}\n" +
         "USB vendor: ${usb.vendorId.hex()} · Product: ${usb.productId.hex()}\n" +
+        "Selected USB device ID: ${usb.selectedDeviceId ?: "unknown"}\n" +
         "USB inventory: ${usb.inventory?.joinToString("\n")?.ifEmpty { "empty" } ?: "unknown"}\n" +
         "Interfaces: ${usb.interfaces.joinToString().ifBlank { "unknown" }}\n" +
         "Permission: ${usb.permission ?: "unknown"} · Adapter: ${usb.adapter ?: "unknown"}\n" +
         "Capabilities: ${state.capabilities.observedModes.joinToString().ifBlank { "unknown" }}"
     fun summary(): String = "$identity\n\nTHERMAL\n${thermal.summary()}\n\nVISIBLE\n" +
         "${visible.summary()}\n\nPairing method: ${method ?: "unknown"}\n$pair\n" +
+        (if (preflightChecks.isEmpty()) "\nPreflight: not run\n" else "\nPreflight checks:\n" +
+            preflightChecks.joinToString("\n") { "${if (it.passed) "PASS" else "FAIL"} ${it.name}: ${it.detail}" } + "\n") +
         "First failure: ${firstFailure?.let { "${it.stage} · ${it.code} · ${it.detail()}" } ?: "none"}"
 
     fun json(): String = JSONObject().apply {
@@ -79,6 +117,7 @@ internal data class DiagnosticReport(
             put("inventory", usb.inventory?.let(::JSONArray) ?: JSONObject.NULL)
             put("vendor", usb.vendorId.hex())
             put("product", usb.productId.hex())
+            put("selectedDeviceId", usb.selectedDeviceId ?: JSONObject.NULL)
             put("interfaces", usb.interfaces.ifEmpty { listOf("unknown") }.let(::JSONArray))
             put("permission", usb.permission ?: "unknown")
             put("adapter", usb.adapter ?: "unknown")
@@ -88,6 +127,7 @@ internal data class DiagnosticReport(
         put("visible", visible.json())
         put("pairingMethod", method?.name ?: "unknown")
         put("pairing", pair)
+        put("preflightChecks", preflightChecksJson(preflightChecks))
         put("firstFailure", firstFailure?.json() ?: JSONObject.NULL)
         put("timeline", JSONArray(events.map { it.json() }))
     }.toString(2)
@@ -124,11 +164,13 @@ internal class Diagnostics {
     private var started = SystemClock.elapsedRealtimeNanos()
     private val timeline = ArrayDeque<ReportEvent>()
     private var firstFailure: ReportEvent? = null
+    private val preflight = ArrayDeque<PreflightCheck>()
 
     fun reset() {
         id = UUID.randomUUID().toString()
         started = SystemClock.elapsedRealtimeNanos()
         timeline.clear()
+        preflight.clear()
         firstFailure = null
     }
 
@@ -144,6 +186,15 @@ internal class Diagnostics {
         append(record)
     }
 
+    fun recordPreflight(check: PreflightCheck, session: String?) {
+        if (preflight.size == 100) preflight.removeFirst()
+        preflight.addLast(check)
+        val event = ReportEvent(check.at, Stage.CAPTURE, if (check.passed) "PREFLIGHT_PASS" else "PREFLIGHT_FAIL",
+            session, elapsed(), "${check.name}: ${check.detail}", null, null, check.exceptionFrames)
+        if (!check.passed && firstFailure == null) firstFailure = event
+        append(event)
+    }
+
     private fun elapsed() = SystemClock.elapsedRealtimeNanos() - started
 
     private fun append(record: ReportEvent) {
@@ -152,10 +203,11 @@ internal class Diagnostics {
     }
 
     fun report(state: E8State, thermal: FeedStatus, visible: FeedStatus, pair: String, method: PairMethod?) =
-        DiagnosticReport(id, state, thermal, visible, pair, method, firstFailure, timeline.toList())
+        DiagnosticReport(id, state, thermal, visible, pair, method, firstFailure, timeline.toList(), preflight.toList())
 }
 
-internal val informationalCodes = setOf(Code.USB_PERMISSION_PENDING, Code.THERMAL_RENDERED_ONLY, Code.MSX_MODE_ACTIVE)
+internal val informationalCodes = setOf(Code.USB_PERMISSION_PENDING, Code.THERMAL_RENDERED_ONLY,
+    Code.UVC_FIRST_FRAME, Code.MSX_MODE_ACTIVE)
 
 internal data class Notice(val observation: String, val action: String? = null)
 
@@ -165,6 +217,7 @@ internal fun Code.notice(feed: Feed?): Notice {
         Code.USB_HOST_UNAVAILABLE -> Notice("This phone does not report USB-host support.", "Use a USB-host capable phone and scan again.")
         Code.USB_NO_DEVICE -> Notice("Android sees no USB device.", "Check camera power, the data cable and the OTG adapter. Scan again.")
         Code.USB_DEVICE_UNRECOGNIZED -> Notice("USB device detected; no adapter matched.", "Export the USB inventory from Diagnostics.")
+        Code.USB_DEVICE_AMBIGUOUS -> Notice("More than one UVC camera is connected.", "Configure the FLIR VID/PID or disconnect other UVC cameras.")
         Code.USB_PERMISSION_PENDING -> Notice("Waiting for USB permission", "Respond to the Android permission prompt.")
         Code.USB_PERMISSION_REQUEST_FAILED -> Notice("Android could not complete the USB permission request.", "Retry and check the underlying result in Diagnostics.")
         Code.USB_PERMISSION_DENIED -> Notice("USB access denied; tap Retry.")
@@ -183,6 +236,7 @@ internal fun Code.notice(feed: Feed?): Notice {
         Code.CAPTURE_WRITE_FAILED -> Notice("Capture could not be saved.", "Check the failed write in Diagnostics and retry.")
         Code.UNEXPECTED_FAILURE -> Notice("The operation failed unexpectedly.", "Check the stage and report ID in Diagnostics.")
         Code.THERMAL_RENDERED_ONLY -> Notice("Rendered thermal image. Calibrated temperatures are unverified.")
+        Code.UVC_FIRST_FRAME -> Notice("A valid decoded UVC callback frame arrived.")
         Code.MSX_MODE_ACTIVE -> Notice("MSX composite active.", "Use separate source modes for paired capture.")
         Code.PHONE_CAMERA_PERMISSION_REQUIRED -> Notice("Android rear camera permission is required for RGB capture.", "Grant CAMERA access and retry the phone camera.")
         Code.PHONE_CAMERA_START_FAILED -> Notice("The Android rear camera did not start.", "Check CameraX diagnostics and retry.")

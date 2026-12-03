@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.delay
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -33,6 +34,82 @@ class CaptureRuntimeTest {
         assertTrue(gate.accepts("session-b", 2))
         gate.invalidate()
         assertFalse(gate.accepts("session-b", 2))
+    }
+
+    @Test fun usbSelectionUsesConfiguredIdentityOrRequiresExactlyOneUvcDevice() {
+        val unrelated = UvcDeviceCandidate(1, 0x1111, 0x2222, false)
+        val cameraA = UvcDeviceCandidate(2, 0x3333, 0x4444, true)
+        val cameraB = UvcDeviceCandidate(3, 0x5555, 0x6666, true)
+        assertEquals(UvcSelection.Selected(cameraA), UvcDeviceSelector.select(listOf(unrelated, cameraA), -1, -1))
+        assertEquals(UvcSelection.Ambiguous(listOf(cameraA, cameraB)),
+            UvcDeviceSelector.select(listOf(cameraA, cameraB), -1, -1))
+        assertEquals(UvcSelection.Selected(cameraB), UvcDeviceSelector.select(listOf(cameraA, cameraB), 0x5555, 0x6666))
+        assertEquals(UvcSelection.Selected(cameraA), UvcDeviceSelector.select(listOf(cameraA, cameraB), 0x3333, -1))
+        assertEquals(UvcSelection.Selected(cameraB), UvcDeviceSelector.select(listOf(cameraA, cameraB), -1, 0x6666))
+        assertTrue(UvcDeviceSelector.select(listOf(cameraA), 0x9999, 0x6666) is UvcSelection.Missing)
+    }
+
+    @Test fun usbPermissionAndConnectionCallbacksAreDeduplicatedButRetryable() {
+        val callbacks = UsbCallbackDeduplicator()
+        assertTrue(callbacks.beginPermission(7))
+        assertFalse(callbacks.beginPermission(7))
+        assertTrue(callbacks.permissionResolved(7))
+        assertFalse(callbacks.permissionResolved(7))
+        assertTrue(callbacks.beginConnection(7))
+        assertFalse(callbacks.beginConnection(7))
+        callbacks.finishConnection(7)
+        assertTrue(callbacks.beginConnection(7))
+        callbacks.clear(7)
+        assertTrue(callbacks.beginPermission(7))
+        callbacks.clearAll()
+        assertTrue(callbacks.beginPermission(7))
+    }
+
+    @Test fun thermalReadinessRequiresValidNv21AndCapturesNegotiatedCallbackMetadata() {
+        val ready = UvcStreamReadiness(1_000L)
+        assertNull(ready.firstFrame)
+        assertNull(ready.accept("MJPEG", 2, 2, ByteArray(6), 2_000L))
+        assertNull(ready.accept("NV21", 2, 2, ByteArray(5), 2_100L))
+        val first = ready.accept("NV21", 4, 2, ByteArray(12), 3_000L)!!
+        assertEquals("NV21", first.encoding)
+        assertEquals(4, first.width)
+        assertEquals(2, first.height)
+        assertEquals(12, first.byteCount)
+        assertEquals(2_000L, first.delayNanos)
+        assertEquals(first, ready.firstFrame)
+    }
+
+    @Test fun cameraDeadlinesFailBoundedOperationsAndPreserveCallerCancellation() = runBlocking {
+        val timeout = runCatching { withCameraDeadline(5L, "test initialization") { delay(100L); "late" } }.exceptionOrNull()
+        assertTrue(timeout is CameraOperationTimeoutException)
+        assertTrue(timeout?.message?.contains("test initialization") == true)
+        val job = launch { withCameraDeadline(5_000L, "test capture") { kotlinx.coroutines.awaitCancellation() } }
+        delay(10L)
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+    }
+
+    @Test fun failedPreflightCheckKeepsStackTraceAndTimeoutIsFailureNotCancellation() = runBlocking {
+        val failed = runPreflightCheck("sample") { error("diagnostic failure") }
+        assertFalse(failed.passed)
+        assertTrue(failed.detail.contains("diagnostic failure"))
+        assertTrue(failed.exceptionFrames.isNotEmpty())
+        val timeout = runPreflightCheck("bounded") {
+            withCameraDeadline(5L, "bounded check") { delay(100L); "too late" }
+        }
+        assertFalse(timeout.passed)
+        assertTrue(timeout.detail.contains("timed out"))
+    }
+
+    @Test fun freshInstallationDefaultsToUsbAndPreflightChecksExportStructuredResults() {
+        assertEquals(SourceMode.USB, DEFAULT_SOURCE_MODE)
+        val checks = listOf(PreflightCheck("usbHostSupport", true, "present"),
+            PreflightCheck("uvcFrameArrival", false, "timed out", listOf("java.lang.TimeoutException")))
+        val json = preflightChecksJson(checks)
+        assertEquals("PASS", json.getJSONObject(0).getString("status"))
+        assertEquals("uvcFrameArrival", json.getJSONObject(1).getString("name"))
+        assertEquals("FAIL", json.getJSONObject(1).getString("status"))
+        assertEquals("java.lang.TimeoutException", json.getJSONObject(1).getJSONArray("exceptionFrames").getString(0))
     }
 
     @Test fun cameraPermissionGateAndStillPayloadValidationRejectInvalidResults() {
@@ -221,10 +298,12 @@ class CaptureRuntimeTest {
     private fun pair(thermalAt: Long = 100, visibleAt: Long = 110): CapturePair {
         val thermal = OriginalImage(OwnedBytes(byteArrayOf(1, 2, 3)), Feed.THERMAL,
             ImageFormat("NV21", 2, 2, 0), FrameTiming(thermalAt, ANDROID_ARRIVAL_CLOCK), "thermal.bin", "AUSBC",
-            sourceIdentity = PhysicalSourceId.FLIR_E8_THERMAL_UVC, acquisitionType = AcquisitionType.UVC_CALLBACK_PAYLOAD)
+            sourceIdentity = PhysicalSourceId.FLIR_E8_THERMAL_UVC, acquisitionType = AcquisitionType.UVC_CALLBACK_PAYLOAD,
+            sourceGeneration = 1, sessionId = "session")
         val visible = OriginalImage(OwnedBytes(byteArrayOf(4, 5, 6)), Feed.VISIBLE,
             ImageFormat("JPEG", 2, 2, 0), FrameTiming(visibleAt, ANDROID_ARRIVAL_CLOCK), "visible.jpg", "CameraX",
-            sourceIdentity = PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB, acquisitionType = AcquisitionType.CAMERAX_STILL)
+            sourceIdentity = PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB, acquisitionType = AcquisitionType.CAMERAX_STILL,
+            sourceGeneration = 1, sessionId = "session")
         return CapturePair(thermal, visible, "session", Instant.parse("2026-12-02T00:00:00Z"),
             PairMethod.NEAREST_FRESH, 10, 50, 40, captureRequestId = "request")
     }
