@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.media.MediaActionSound
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +16,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
@@ -46,12 +49,18 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private val feeds = mapOf(Feed.THERMAL to Monitor(), Feed.VISIBLE to Monitor())
     private val window = PairWindow()
     private val captureTransaction = PairedCaptureTransaction()
+    private val shutterSound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
+    private val mutableMessages = MutableSharedFlow<String>(extraBufferCapacity = 2)
+    val messages = mutableMessages.asSharedFlow()
     private var current: E8State = E8State(DEFAULT_SOURCE_MODE)
     private lateinit var source: E8Source
     private var sourceJobs: List<Job> = emptyList()
     private var busy: Job? = null
     private var changing = true
     private var ready = false
+    // Lifecycle can resume before asynchronous store recovery/source creation finishes. Retain the
+    // latest state so the first USB permission handoff is not lost.
+    private val foregroundLifecycle = ForegroundLifecycleState()
     private var visiblePage = true
     private var images = emptyList<MediaEntry>()
     private var activeNotice: DiagnosticEvent? = null
@@ -96,6 +105,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 (active as? SourceShutdown)?.shutdown()
             }
         }
+        shutterSound.release()
     }
 
     fun setPreviewScreen(active: Boolean) {
@@ -163,7 +173,13 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
             try {
                 val checks = (attached as? DiagnosticPreflight)?.runDiagnosticPreflight()?.toMutableList()
                     ?: mutableListOf(PreflightCheck("hardwareSource", false, "Active source does not expose USB hardware preflight"))
-                if (current.mode == SourceMode.USB) checks.add(0, usbAttachIntentCheck.asPreflightCheck())
+                if (current.mode == SourceMode.USB) {
+                    checks.add(0, usbAttachIntentCheck.asPreflightCheck())
+                    val thermal = feeds.getValue(Feed.THERMAL)
+                    checks += E8PowerDiagnostics.telemetryUnavailable()
+                    checks += E8PowerDiagnostics.streamEvidence(current.usb.permission, current.usb.selectedDeviceId,
+                        current.stage, thermal.received, thermal.picture?.frame?.timing?.ageAt(now()))
+                }
                 checks += runPreflightCheck("storageWritable") {
                     withContext(Dispatchers.IO) {
                         store.preflightWritable()
@@ -194,6 +210,15 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
 
     fun onUsbAttachIntent(action: String?, device: android.hardware.usb.UsbDevice?) {
         usbAttachIntentCheck = UsbAttachIntentDetector.inspect(action, device?.deviceId, device?.vendorId, device?.productId)
+    }
+
+    fun recordE8BatteryObservation(level: E8BatteryLevelObserved, charging: E8ChargingObserved) {
+        if (current.mode != SourceMode.USB) return
+        val thermal = feeds.getValue(Feed.THERMAL)
+        diagnostics.recordPreflight(E8PowerDiagnostics.userObservation(level, charging,
+            current.usb.permission, current.usb.selectedDeviceId, current.stage, thermal.received,
+            thermal.picture?.frame?.timing?.ageAt(now())), current.session)
+        publish()
     }
 
     fun setFaults(faults: SimulationFaults) {
@@ -234,6 +259,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun appForegrounded(foreground: Boolean) {
+        foregroundLifecycle.update(foreground)
         val active = sourceOrNull() as? PhoneCameraSession ?: return
         val session = current.session ?: return
         viewModelScope.launch {
@@ -267,7 +293,11 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 val entry = captureTransaction.execute(
                     acquire = { source.capturePair() },
                     validate = { candidate -> validatePair(candidate, session).also { lastPair = it } },
-                    commit = { pair -> store.save(pair, mode, study, failSecond) { requirePairCurrent(pair, session) } }
+                    commit = { pair -> store.save(pair, mode, study, failSecond) { requirePairCurrent(pair, session) } },
+                    onCommitted = {
+                        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+                        mutableMessages.tryEmit("Capture saved")
+                    }
                 )
                 if (entry != null) images = listOf(entry) + images
             } catch (e: CancellationException) {
@@ -276,6 +306,36 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 record(e.event.withTrace(e))
             } catch (e: Exception) {
                 unexpected(Stage.CAPTURE, e)
+            } finally {
+                busy = null
+                publish()
+            }
+        }
+        busy?.start()
+        publish()
+    }
+
+    fun deleteCapture(id: String) = updateMedia { store.deleteCapture(id) }
+
+    fun clearMedia() = updateMedia { store.clearMedia() }
+
+    private fun updateMedia(operation: () -> Unit) {
+        if (!ready || changing) return
+        if (busy != null) {
+            mutableMessages.tryEmit("Wait for the current capture or storage operation to finish")
+            return
+        }
+        busy = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                withContext(Dispatchers.IO) { operation() }
+                images = withContext(Dispatchers.IO) { store.recoverAndList() }
+                mutableMessages.tryEmit("Media updated")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                runCatching { withContext(Dispatchers.IO) { images = store.recoverAndList() } }
+                unexpected(Stage.STORAGE, e)
+                mutableMessages.tryEmit("Media could not be updated")
             } finally {
                 busy = null
                 publish()
@@ -319,6 +379,18 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         try {
             attached.connect()
             syncState(attached.state.value)
+            // ON_RESUME may have arrived before attach completed; replay it once USB callbacks and
+            // the independent CameraX source are initialized.
+            if (foregroundLifecycle.shouldResumeAfterSourceAttach()) {
+                (attached as? PhoneCameraSession)?.let { phone ->
+                    attached.state.value.session?.let { session ->
+                        viewModelScope.launch { phone.startPhoneCamera(session) }
+                    }
+                }
+                (attached as? UsbForegroundSession)?.let { usb ->
+                    viewModelScope.launch { usb.resumeUsbConnection() }
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CaptureException) {

@@ -46,7 +46,8 @@ internal class CaptureStore(private val root: File) {
 
     fun recoverAndList(): List<MediaEntry> {
         root.mkdirs()
-        root.listFiles()?.filter { it.name.startsWith(".pending-") }?.forEach { it.deleteRecursively() }
+        root.listFiles()?.filter { it.name.startsWith(".pending-") || it.name.startsWith(".deleting-") }
+            ?.forEach { it.deleteRecursively() }
         return list()
     }
 
@@ -54,6 +55,33 @@ internal class CaptureStore(private val root: File) {
         .filter { it.isDirectory && !it.name.startsWith(".") }
         .mapNotNull { directory -> runCatching { read(directory) }.getOrNull() }
         .sortedByDescending { it.date }
+
+    /** Removes only a committed UUID capture directory; staged transactions are never addressable. */
+    fun deleteCapture(id: String) {
+        val uuid = runCatching { UUID.fromString(id) }.getOrNull()
+        require(uuid != null && uuid.toString().equals(id, ignoreCase = true)) { "Invalid capture ID" }
+        val target = File(root, uuid.toString())
+        if (target.exists()) {
+            check(target.isDirectory) { "Capture is not a directory" }
+            deleteCommittedDirectory(target)
+        }
+    }
+
+    /** Clears committed captures only. Pending staged pairs remain owned by their active transaction. */
+    fun clearMedia() {
+        root.listFiles().orEmpty().filter { it.isDirectory && !it.name.startsWith(".") }.forEach { directory ->
+            val uuid = runCatching { UUID.fromString(directory.name) }.getOrNull()
+            if (uuid != null && uuid.toString() == directory.name) {
+                deleteCommittedDirectory(directory)
+            }
+        }
+    }
+
+    private fun deleteCommittedDirectory(directory: File) {
+        val tombstone = File(root, ".deleting-${directory.name}-${UUID.randomUUID()}")
+        Files.move(directory.toPath(), tombstone.toPath(), ATOMIC_MOVE)
+        check(tombstone.deleteRecursively()) { "Could not remove capture ${directory.name}" }
+    }
 
     suspend fun save(
         pair: CapturePair,
