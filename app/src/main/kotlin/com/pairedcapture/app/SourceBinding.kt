@@ -11,6 +11,10 @@ internal interface PhoneCameraSession {
     suspend fun stopPhoneCamera()
 }
 
+internal interface UsbForegroundSession {
+    suspend fun resumeUsbConnection()
+}
+
 internal interface SourceShutdown { fun shutdown() }
 
 internal interface DiagnosticPreflight {

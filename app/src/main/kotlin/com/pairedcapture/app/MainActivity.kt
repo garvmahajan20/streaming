@@ -466,12 +466,17 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage, repo
     LaunchedEffect(image) {
         try {
             bitmap = withContext(Dispatchers.IO) {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(image.file.path, bounds)
-                var sample = 1
-                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
-                BitmapFactory.decodeFile(image.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
-                    ?.oriented(image.format.orientationDegrees)
+                val decoded = if (image.format.encoding.equals("NV21", ignoreCase = true)) {
+                    val pixels = Nv21PreviewConverter.toArgb(image.file.readBytes(), image.format.width, image.format.height)
+                    Bitmap.createBitmap(pixels, image.format.width, image.format.height, Bitmap.Config.ARGB_8888)
+                } else {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(image.file.path, bounds)
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+                    BitmapFactory.decodeFile(image.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+                }
+                decoded?.oriented(image.format.orientationDegrees)
             } ?: error("Saved ${image.format.encoding} ${image.format.width}x${image.format.height} original could not be decoded (${image.file.length()} bytes)")
         } catch (e: CancellationException) {
             throw e

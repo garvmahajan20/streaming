@@ -93,6 +93,21 @@ internal class UsbCallbackDeduplicator {
     }
 }
 
+internal object UsbResumePolicy {
+    const val PERMISSION_CALLBACK_TIMEOUT_MILLIS = 15_000L
+    const val CAMERA_OPEN_TIMEOUT_MILLIS = 10_000L
+    const val FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
+
+    fun shouldRetry(cameraPresent: Boolean, cameraOpened: Boolean, firstFrameReceived: Boolean,
+        connectionAgeMillis: Long, permissionAgeMillis: Long?): Boolean {
+        if (firstFrameReceived) return false
+        if (permissionAgeMillis != null) return permissionAgeMillis >= PERMISSION_CALLBACK_TIMEOUT_MILLIS
+        if (!cameraPresent) return true
+        return if (cameraOpened) connectionAgeMillis >= FIRST_FRAME_TIMEOUT_MILLIS
+        else connectionAgeMillis >= CAMERA_OPEN_TIMEOUT_MILLIS
+    }
+}
+
 internal data class UvcFirstFrame(val encoding: String, val width: Int, val height: Int,
     val byteCount: Int, val arrivalNanos: Long, val delayNanos: Long)
 
