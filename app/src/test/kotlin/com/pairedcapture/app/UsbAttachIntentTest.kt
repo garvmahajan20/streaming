@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class UsbAttachIntentTest {
     @Test fun launcherOpenIsReportedAsSkippedRatherThanUsbDetectionFailure() {
@@ -32,5 +33,13 @@ class UsbAttachIntentTest {
         assertEquals(UsbAttachIntentStatus.DEVICE_MISMATCH, different.status)
         assertFalse(different.asPreflightCheck().passed)
         assertTrue(different.asPreflightCheck().detail.contains("expected observed FLIR E8"))
+    }
+
+    @Test fun androidUsbChooserMatchesKnownFlirIdAndGenericUvcClass() {
+        val filter = File("src/main/res/xml/e8_usb_device_filter.xml")
+        assertTrue("USB attach filter must be available to unit tests", filter.isFile)
+        val xml = filter.readText()
+        assertTrue(xml.contains("vendor-id=\"2507\" product-id=\"4103\""))
+        assertTrue(xml.contains("<usb-device class=\"14\""))
     }
 }
