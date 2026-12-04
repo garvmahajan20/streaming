@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.view.Surface
 import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.FocusMeteringAction
@@ -110,7 +111,9 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                     val capture = ImageCapture.Builder()
-                        // Match the E8's 4:3 frame for direct overlay/comparison.
+                        // Request a landscape output to match the E8's 320x240 raster regardless
+                        // of the phone's portrait display orientation.
+                        .setTargetRotation(Surface.ROTATION_90)
                         .setResolutionSelector(ResolutionSelector.Builder()
                             .setResolutionStrategy(ResolutionStrategy(Size(RGB_STILL_WIDTH, RGB_STILL_HEIGHT),
                                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))

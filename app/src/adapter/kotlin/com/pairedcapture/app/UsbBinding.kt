@@ -770,10 +770,13 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 val validated = PairedCaptureValidation.validate(pair, checkNotNull(activeSession), SourceMode.USB,
                     SystemClock.elapsedRealtimeNanos())
                 check(session == activeSession && generation.get() == activeGeneration) { "Source generation changed during paired acquisition" }
+                val (visibleWidth, visibleHeight) = validated.visible.format.orientedDimensions()
                 "Genuine originals acquired then discarded; request=${validated.captureRequestId}; " +
                     "thermal=${validated.thermal.format.encoding} ${validated.thermal.format.width}x${validated.thermal.format.height} " +
-                    "age=${validated.thermalAgeNanos} ns; visible=${validated.visible.format.encoding} " +
-                    "${validated.visible.format.width}x${validated.visible.format.height} age=${validated.visibleAgeNanos} ns; " +
+                    "age=${validated.thermalAgeNanos} ns; visible=${validated.visible.format.encoding} encoded=" +
+                    "${validated.visible.format.width}x${validated.visible.format.height}, " +
+                    "rotation=${validated.visible.format.orientationDegrees}Â°, oriented=${visibleWidth}x${visibleHeight}, " +
+                    "age=${validated.visibleAgeNanos} ns; " +
                     "arrivalOffset=${validated.differenceNanos} ns; hardware synchronized=false"
             }
         } else checks += PreflightCheck("disposablePairedAcquisition", false,

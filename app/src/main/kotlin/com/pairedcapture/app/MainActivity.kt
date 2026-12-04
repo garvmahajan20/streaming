@@ -520,7 +520,8 @@ private fun StoredPane(modifier: Modifier, name: String, image: SavedImage, repo
                 Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         }
         ImageActions(image, name, report)
-        Text("${image.format.width} × ${image.format.height} · ${image.format.encoding}",
+        val (displayWidth, displayHeight) = image.format.orientedDimensions()
+        Text("${displayWidth} × ${displayHeight} · ${image.format.encoding}",
             style = MaterialTheme.typography.bodySmall)
         Text(image.mode, color = palette.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
