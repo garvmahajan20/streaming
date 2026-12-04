@@ -123,9 +123,10 @@ internal object UsbHealthPolicy {
     const val NO_FRAME_GRACE_MILLIS = UsbResumePolicy.FIRST_FRAME_TIMEOUT_MILLIS * 2
 
     fun action(deviceVisible: Boolean, cameraPresent: Boolean, cameraOpened: Boolean,
-        permissionPending: Boolean, connectionAgeMillis: Long, lastFrameAgeMillis: Long?): UsbHealthAction {
+        permissionPending: Boolean, connectionAgeMillis: Long, lastFrameAgeMillis: Long?,
+        retryPermission: Boolean = false): UsbHealthAction {
         if (permissionPending) return UsbHealthAction.NONE
-        if (!cameraPresent) return if (deviceVisible) UsbHealthAction.NONE else UsbHealthAction.DISCOVER
+        if (!cameraPresent) return if (!deviceVisible || retryPermission) UsbHealthAction.DISCOVER else UsbHealthAction.NONE
         if (cameraOpened) {
             if (lastFrameAgeMillis == null) return if (connectionAgeMillis >= NO_FRAME_GRACE_MILLIS)
                 UsbHealthAction.RESTART_STREAM else UsbHealthAction.NONE

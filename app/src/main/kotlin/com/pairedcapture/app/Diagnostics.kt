@@ -295,7 +295,7 @@ internal fun Code.notice(feed: Feed?): Notice {
         Code.THERMAL_RENDERED_ONLY -> Notice("Rendered thermal image. Calibrated temperatures are unverified.")
         Code.UVC_FIRST_FRAME -> Notice("A valid decoded UVC callback frame arrived.")
         Code.MSX_MODE_ACTIVE -> Notice("MSX composite active.", "Use separate source modes for paired capture.")
-        Code.PHONE_CAMERA_PERMISSION_REQUIRED -> Notice("Android rear camera permission is required for RGB capture.", "Grant CAMERA access and retry the phone camera.")
+        Code.PHONE_CAMERA_PERMISSION_REQUIRED -> Notice("Android Camera permission is required for rear RGB and USB camera access.", "Grant CAMERA access; the app will then retry USB discovery and request the E8 access it needs.")
         Code.PHONE_CAMERA_START_FAILED -> Notice("The Android rear camera did not start.", "Check CameraX diagnostics and retry.")
         Code.PHONE_STILL_CAPTURE_FAILED -> Notice("The Android rear camera still could not be captured.", "Wait for the RGB camera to become ready and retry.")
     }

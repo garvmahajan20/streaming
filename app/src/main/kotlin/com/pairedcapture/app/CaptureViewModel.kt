@@ -263,6 +263,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
         val session = current.session ?: return
         if (active is PhoneCameraSession) viewModelScope.launch {
             active.startPhoneCamera(session)
+            (active as? UsbForegroundSession)?.resumeUsbConnection()
         }
     }
 
