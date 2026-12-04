@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- VID/PID observed from the user's FLIR E8 USB diagnostics report. -->
+    <!-- Prefer the observed FLIR identity when Android reports it. -->
     <usb-device vendor-id="2507" product-id="4103" />
+    <!--
+        Some USB-C/OTG stacks report composite UVC devices with a different product ID.
+        Match the USB Video class as a chooser fallback; runtime selection still refuses
+        ambiguity and only opens the configured FLIR identity or a sole UVC candidate.
+    -->
+    <usb-device class="14" />
 </resources>

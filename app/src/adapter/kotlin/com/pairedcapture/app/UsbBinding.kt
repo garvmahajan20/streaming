@@ -88,6 +88,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     @Volatile private var latestThermal: PreviewFrame? = null
     @Volatile private var activeDeviceId: Int? = null
     @Volatile private var selectedDeviceId: Int? = null
+    @Volatile private var attachIntentDevice: UsbDevice? = null
     @Volatile private var camera: MultiCameraClient.ICamera? = null
     @Volatile private var opened = false
     @Volatile private var stopped = false
@@ -199,6 +200,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
         override fun onDetachDec(device: UsbDevice?) {
             val id = device?.deviceId ?: return
+            if (attachIntentDevice?.deviceId == id) attachIntentDevice = null
             callbackDeduplicator.clear(id)
             pendingConnections.remove(id)
             if (selectedDeviceId == id) selectedDeviceId = null
@@ -366,7 +368,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source", Feed.VISIBLE)
     }
 
-    private fun enumerateDevices(): List<UsbDevice> = (client.getDeviceList().orEmpty() + usbManager.deviceList.values)
+    private fun enumerateDevices(): List<UsbDevice> = (client.getDeviceList().orEmpty() + usbManager.deviceList.values +
+        listOfNotNull(attachIntentDevice))
         .distinctBy { it.deviceId }
 
     private fun updateInventory(devices: List<UsbDevice>) {
@@ -389,7 +392,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         connectionHandler.postDelayed(task, delayMillis)
     }
 
-    override fun onUsbAttachObserved() {
+    override fun onUsbAttachObserved(device: UsbDevice?) {
+        if (device != null) attachIntentDevice = device
         if (!stopped && session != null) scheduleDeviceSelection(0L)
     }
 
@@ -737,6 +741,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         clearPendingPermissions()
         callbackDeduplicator.clearAll()
         selectedDeviceId = null
+        attachIntentDevice = null
         phone.stop()
         camera?.closeCamera()
         camera = null

@@ -122,15 +122,15 @@ class CaptureRuntimeTest {
     }
 
     @Test fun usbAttachRescanIsRetainedUntilSourceInitializationFinishes() {
-        val state = UsbAttachRescanState()
-        assertFalse(state.consumePending())
-        state.markPending() // MainActivity can receive the attach handoff before CaptureStore recovery.
-        assertTrue(state.consumePending())
-        assertFalse(state.consumePending())
-        state.markPending()
-        state.markPending() // Duplicate attach handoffs coalesce to one scan.
-        assertTrue(state.consumePending())
-        assertFalse(state.consumePending())
+        val state = UsbAttachRescanState<String>()
+        assertNull(state.consumePending())
+        state.markPending("device-42") // Retain Android's UsbDevice payload until startup completes.
+        assertEquals("device-42", state.consumePending()?.device)
+        assertNull(state.consumePending())
+        state.markPending("device-42")
+        state.markPending() // Duplicate action without an extra preserves the device payload.
+        assertEquals("device-42", state.consumePending()?.device)
+        assertNull(state.consumePending())
     }
 
     @Test fun foregroundResumeBeforeSourceInitializationIsRetainedUntilAttachCompletes() {
