@@ -139,14 +139,27 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     connectionHandler.postDelayed(timeout, UVC_FIRST_FRAME_TIMEOUT_MILLIS)
                 }
                 ICameraStateCallBack.State.CLOSED -> {
+                    // A UVC stream can close without a reliable USB detach callback. Release
+                    // every reference that would otherwise make discovery think this camera
+                    // is still active when the OTG device is re-attached.
                     opened = false
                     latestThermal = null
                     streamReadiness = null
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
+                    openTimeout?.let(connectionHandler::removeCallbacks)
+                    openTimeout = null
                     callbackGate.stopped(callbackSession, callbackGeneration)
+                    if (camera === expectedCamera && activeDeviceId == expectedDeviceId) {
+                        camera = null
+                        activeDeviceId = null
+                        latestThermal = null
+                        streamReadiness = null
+                        generation.incrementAndGet()
+                    }
                     publishState(Stage.DISCONNECTED, capabilities = state.value.capabilities.copy(thermalLive = false))
+                    scheduleDeviceSelection(750L)
                 }
                 ICameraStateCallBack.State.ERROR -> {
                     opened = false
@@ -155,8 +168,24 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
+                    openTimeout?.let(connectionHandler::removeCallbacks)
+                    openTimeout = null
                     callbackGate.stopped(callbackSession, callbackGeneration)
+                    val failedCamera = expectedCamera
+                    if (camera === expectedCamera && activeDeviceId == expectedDeviceId) {
+                        camera = null
+                        activeDeviceId = null
+                        latestThermal = null
+                        streamReadiness = null
+                        generation.incrementAndGet()
+                    }
                     emit(Stage.START, Code.STREAM_START_FAILED, msg ?: "AUSBC camera open failed")
+                    // Close the failed native camera outside its state callback, then retry
+                    // discovery after libuvc has had time to release the USB interface.
+                    connectionHandler.postDelayed({
+                        try { failedCamera.closeCamera() } catch (_: Exception) { }
+                        scheduleDeviceSelection(750L)
+                    }, 250L)
                 }
             }
         }
