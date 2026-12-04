@@ -423,7 +423,12 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 UVC_RECOVERY_MAX_RETRY_DELAY_MILLIS
             )
             recoveryAttempt = (recoveryAttempt + 1).coerceAtMost(3)
-            discoverAndRequestDevice(fromRecovery = true)
+            if (cameraNeedsRestart) {
+                // Give libuvc time to release the interface before requesting permission again.
+                scheduleDeviceSelection(750L)
+            } else {
+                discoverAndRequestDevice(fromRecovery = true)
+            }
             scheduleRecoveryPoll(delay)
         }
         recoveryPoll = task
