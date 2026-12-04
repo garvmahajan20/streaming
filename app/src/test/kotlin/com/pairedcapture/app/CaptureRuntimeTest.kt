@@ -98,6 +98,41 @@ class CaptureRuntimeTest {
         assertFalse(UsbResumePolicy.mayRetryFirstFrame(UsbResumePolicy.MAX_AUTOMATIC_FRAME_RECOVERIES))
     }
 
+    @Test fun usbHealthPollRediscoversMissingDeviceAndRestartsOnlyStalledStreams() {
+        assertEquals(UsbHealthAction.DISCOVER,
+            UsbHealthPolicy.action(deviceVisible = false, cameraPresent = false, cameraOpened = false,
+                permissionPending = false, connectionAgeMillis = 20_000, lastFrameAgeMillis = null))
+        assertEquals(UsbHealthAction.NONE,
+            UsbHealthPolicy.action(deviceVisible = false, cameraPresent = false, cameraOpened = false,
+                permissionPending = true, connectionAgeMillis = 20_000, lastFrameAgeMillis = null))
+        assertEquals(UsbHealthAction.NONE,
+            UsbHealthPolicy.action(deviceVisible = true, cameraPresent = true, cameraOpened = true,
+                permissionPending = false, connectionAgeMillis = 20_000, lastFrameAgeMillis = 4_999))
+        assertEquals(UsbHealthAction.RESTART_STREAM,
+            UsbHealthPolicy.action(deviceVisible = true, cameraPresent = true, cameraOpened = true,
+                permissionPending = false, connectionAgeMillis = 20_000, lastFrameAgeMillis = 5_000))
+        assertEquals(UsbHealthAction.NONE,
+            UsbHealthPolicy.action(deviceVisible = true, cameraPresent = true, cameraOpened = false,
+                permissionPending = false, connectionAgeMillis = UsbHealthPolicy.OPEN_CALLBACK_GRACE_MILLIS - 1,
+                lastFrameAgeMillis = null))
+        assertEquals(UsbHealthAction.RESTART_STREAM,
+            UsbHealthPolicy.action(deviceVisible = true, cameraPresent = true, cameraOpened = false,
+                permissionPending = false, connectionAgeMillis = UsbHealthPolicy.OPEN_CALLBACK_GRACE_MILLIS,
+                lastFrameAgeMillis = null))
+    }
+
+    @Test fun usbAttachRescanIsRetainedUntilSourceInitializationFinishes() {
+        val state = UsbAttachRescanState()
+        assertFalse(state.consumePending())
+        state.markPending() // MainActivity can receive the attach handoff before CaptureStore recovery.
+        assertTrue(state.consumePending())
+        assertFalse(state.consumePending())
+        state.markPending()
+        state.markPending() // Duplicate attach handoffs coalesce to one scan.
+        assertTrue(state.consumePending())
+        assertFalse(state.consumePending())
+    }
+
     @Test fun foregroundResumeBeforeSourceInitializationIsRetainedUntilAttachCompletes() {
         val lifecycle = ForegroundLifecycleState()
         lifecycle.update(true) // Activity ON_RESUME while CaptureStore recovery is still running.

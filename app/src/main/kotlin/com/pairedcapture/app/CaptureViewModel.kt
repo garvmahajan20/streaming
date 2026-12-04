@@ -71,6 +71,7 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
     private var lastPairProblem: Code? = null
     private var currentFaults = SimulationFaults()
     private var usbAttachIntentCheck = UsbAttachIntentDetector.inspect(null, null, null, null)
+    private val usbAttachRescan = UsbAttachRescanState()
     private val mutableUi = MutableStateFlow(snapshot())
     val ui = mutableUi.asStateFlow()
 
@@ -210,6 +211,10 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
 
     fun onUsbAttachIntent(action: String?, device: android.hardware.usb.UsbDevice?) {
         usbAttachIntentCheck = UsbAttachIntentDetector.inspect(action, device?.deviceId, device?.vendorId, device?.productId)
+        if (action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED || device != null) {
+            usbAttachRescan.markPending()
+            sourceOrNull()?.let { (it as? UsbAttachSession)?.onUsbAttachObserved() }
+        }
     }
 
     fun recordE8BatteryObservation(level: E8BatteryLevelObserved, charging: E8ChargingObserved) {
@@ -390,6 +395,9 @@ internal class CaptureViewModel(application: Application) : AndroidViewModel(app
                 (attached as? UsbForegroundSession)?.let { usb ->
                     viewModelScope.launch { usb.resumeUsbConnection() }
                 }
+            }
+            if (usbAttachRescan.consumePending()) {
+                (attached as? UsbAttachSession)?.onUsbAttachObserved()
             }
         } catch (e: CancellationException) {
             throw e

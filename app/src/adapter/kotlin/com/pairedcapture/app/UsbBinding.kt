@@ -36,7 +36,7 @@ private const val UVC_FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
 
 /** AUSBC is the sole USB owner: it handles discovery, permission, UVC negotiation and native streaming. */
 private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, PhoneCameraSession, SourceShutdown,
-    DiagnosticPreflight, CapturePairCurrentness, UsbForegroundSession {
+    DiagnosticPreflight, CapturePairCurrentness, UsbForegroundSession, UsbAttachSession {
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
     private val configuredVendor = BuildConfig.FLIR_E8_VENDOR_ID
@@ -49,6 +49,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var automaticFrameRecoveries = 0
     private var scheduledSelection: Runnable? = null
+    @Volatile private var healthPoll: Runnable? = null
+    @Volatile private var lastNoDeviceDiagnosticMillis = -15_000L
     @Volatile private var firstFrameTimeout: Runnable? = null
     private var openTimeout: Runnable? = null
     @Volatile private var candidateInventory: List<String> = emptyList()
@@ -359,6 +361,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
         client.register()
         discoverAndRequestDevice()
+        scheduleUsbHealthPoll()
         if (phone.hasCameraPermission()) startPhoneCamera(activeSession)
         else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source", Feed.VISIBLE)
     }
@@ -384,6 +387,62 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         val task = Runnable { if (!stopped) discoverAndRequestDevice() }
         scheduledSelection = task
         connectionHandler.postDelayed(task, delayMillis)
+    }
+
+    override fun onUsbAttachObserved() {
+        if (!stopped && session != null) scheduleDeviceSelection(0L)
+    }
+
+    /** Keep startup discovery alive if Android/AUSBC attach callbacks arrive late or are missed. */
+    private fun scheduleUsbHealthPoll() {
+        if (stopped || session == null) return
+        healthPoll?.let(connectionHandler::removeCallbacks)
+        val task = Runnable {
+            healthPoll = null
+            if (stopped || session == null) return@Runnable
+            val now = SystemClock.elapsedRealtimeNanos()
+            val frame = latestThermal
+            val frameAgeMillis = frame?.timing?.ageAt(now)?.div(1_000_000L)
+            val connectionAgeMillis = if (connectionStartedNanos == 0L) 0L
+                else (now - connectionStartedNanos).coerceAtLeast(0L) / 1_000_000L
+            val deviceVisible = runCatching { enumerateDevices().any(::isVideoDevice) }.getOrDefault(false)
+            when (UsbHealthPolicy.action(deviceVisible, camera != null, opened,
+                    pendingConnections.isNotEmpty(), connectionAgeMillis, frameAgeMillis)) {
+                UsbHealthAction.NONE -> Unit
+                UsbHealthAction.DISCOVER -> discoverAndRequestDevice()
+                UsbHealthAction.RESTART_STREAM -> {
+                    val failedCamera = camera
+                    val failedId = activeDeviceId
+                    val callbackSession = session
+                    val callbackGeneration = generation.get()
+                    generation.incrementAndGet()
+                    callbackGate.invalidate()
+                    camera = null
+                    activeDeviceId = null
+                    opened = false
+                    latestThermal = null
+                    streamReadiness = null
+                    firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                    firstFrameTimeout = null
+                    openTimeout?.let(connectionHandler::removeCallbacks)
+                    openTimeout = null
+                    failedId?.let { callbackDeduplicator.clear(it); pendingConnections.remove(it) }
+                    publishState(Stage.DISCONNECTED,
+                        capabilities = state.value.capabilities.copy(thermalLive = false),
+                        usb = state.value.usb.copy(permission = "Unknown"))
+                    emit(Stage.DISCONNECTED, Code.USB_DISCONNECTED,
+                        "USB health check: no current NV21 callback or camera-open state became stale; releasing UVC and rediscovering.")
+                    runCatching { failedCamera?.closeCamera() }
+                    if (callbackSession != null) {
+                        // Defer discovery so libuvc can release the interface first.
+                        scheduleDeviceSelection(750L)
+                    }
+                }
+            }
+            scheduleUsbHealthPoll()
+        }
+        healthPoll = task
+        connectionHandler.postDelayed(task, 1_500L)
     }
 
     private fun discoverAndRequestDevice() {
@@ -447,8 +506,12 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 selectedDeviceId = null
                 publishState(Stage.ENUMERATION, usb = state.value.usb.copy(selectedDeviceId = null, permission = "Not requested"))
                 val hasUsbDevices = devices.isNotEmpty()
-                emit(Stage.ENUMERATION, if (hasUsbDevices) Code.USB_DEVICE_UNRECOGNIZED else Code.USB_NO_DEVICE,
-                    "${selection.reason}; candidates=${candidateInventory.joinToString()}")
+                val nowMillis = SystemClock.elapsedRealtime()
+                if (hasUsbDevices || nowMillis - lastNoDeviceDiagnosticMillis >= 15_000L) {
+                    emit(Stage.ENUMERATION, if (hasUsbDevices) Code.USB_DEVICE_UNRECOGNIZED else Code.USB_NO_DEVICE,
+                        "${selection.reason}; candidates=${candidateInventory.joinToString()}")
+                    lastNoDeviceDiagnosticMillis = nowMillis
+                }
             }
         }
     }
@@ -669,6 +732,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         streamReadiness = null
         connectionHandler.removeCallbacksAndMessages(null)
         scheduledSelection = null
+        healthPoll = null
         firstFrameTimeout = null
         clearPendingPermissions()
         callbackDeduplicator.clearAll()

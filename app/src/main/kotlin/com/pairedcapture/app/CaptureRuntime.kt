@@ -114,6 +114,41 @@ internal object UsbResumePolicy {
     }
 }
 
+/** Actions for periodic USB health checks; permission requests remain callback driven. */
+internal enum class UsbHealthAction { NONE, DISCOVER, RESTART_STREAM }
+
+internal object UsbHealthPolicy {
+    const val FRAME_STALL_TIMEOUT_MILLIS = 5_000L
+    const val OPEN_CALLBACK_GRACE_MILLIS = UsbResumePolicy.CAMERA_OPEN_TIMEOUT_MILLIS + 3_000L
+    const val NO_FRAME_GRACE_MILLIS = UsbResumePolicy.FIRST_FRAME_TIMEOUT_MILLIS * 2
+
+    fun action(deviceVisible: Boolean, cameraPresent: Boolean, cameraOpened: Boolean,
+        permissionPending: Boolean, connectionAgeMillis: Long, lastFrameAgeMillis: Long?): UsbHealthAction {
+        if (permissionPending) return UsbHealthAction.NONE
+        if (!cameraPresent) return if (deviceVisible) UsbHealthAction.NONE else UsbHealthAction.DISCOVER
+        if (cameraOpened) {
+            if (lastFrameAgeMillis == null) return if (connectionAgeMillis >= NO_FRAME_GRACE_MILLIS)
+                UsbHealthAction.RESTART_STREAM else UsbHealthAction.NONE
+            return if (lastFrameAgeMillis >= FRAME_STALL_TIMEOUT_MILLIS) UsbHealthAction.RESTART_STREAM
+                else UsbHealthAction.NONE
+        }
+        return if (connectionAgeMillis >= OPEN_CALLBACK_GRACE_MILLIS) UsbHealthAction.RESTART_STREAM
+            else UsbHealthAction.NONE
+    }
+}
+
+internal interface UsbAttachSession { fun onUsbAttachObserved() }
+
+internal class UsbAttachRescanState {
+    private var pending = false
+    @Synchronized fun markPending() { pending = true }
+    @Synchronized fun consumePending(): Boolean {
+        if (!pending) return false
+        pending = false
+        return true
+    }
+}
+
 /** Retains Activity foreground transitions that can arrive before asynchronous source startup. */
 internal class ForegroundLifecycleState {
     @Volatile private var foreground = false
