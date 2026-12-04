@@ -212,6 +212,7 @@ class CaptureRuntimeTest {
         assertEquals(320, RGB_STILL_WIDTH)
         assertEquals(240, RGB_STILL_HEIGHT)
         assertArrayEquals(jpeg, CameraStillPayload.validate(jpeg, 320, 240, 320, 240))
+        assertArrayEquals(jpeg, CameraStillPayload.validate(jpeg, 240, 320, 240, 320, 90))
         assertTrue(runCatching { CameraStillPayload.validate(byteArrayOf(1, 2, 3, 4, 5), 320, 240, 320, 240) }.isFailure)
         assertTrue(runCatching { CameraStillPayload.validate(jpeg, 640, 480, 640, 480) }.isFailure)
         assertTrue(runCatching { CameraStillPayload.validate(jpeg, 320, 240, 640, 480) }.isFailure)
@@ -222,7 +223,8 @@ class CaptureRuntimeTest {
         var requests = 0
         val requester = StillCaptureRequester { callback ->
             requests++
-            callback(Result.success(StillCaptureResult(jpeg, 320, 240, 320, 240, 90)))
+            // The OnePlus report returned portrait buffer dimensions with a 90-degree transform.
+            callback(Result.success(StillCaptureResult(jpeg, 240, 320, 240, 320, 90)))
         }
         val frame = requestCameraStill("phone", 3, requester, { "phone" }, { 3L }, { 22L }, { 123L })
         assertEquals(1, requests)
@@ -231,9 +233,10 @@ class CaptureRuntimeTest {
         assertEquals(PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB, frame.sourceIdentity)
         assertEquals(AcquisitionType.CAMERAX_STILL, frame.acquisitionType)
         assertEquals("JPEG", frame.format.encoding)
-        assertEquals(320, frame.format.width)
-        assertEquals(240, frame.format.height)
+        assertEquals(240, frame.format.width)
+        assertEquals(320, frame.format.height)
         assertEquals(90, frame.format.orientationDegrees)
+        assertEquals(320 to 240, frame.format.orientedDimensions())
         assertArrayEquals(jpeg, frame.pixels.copy())
     }
 
