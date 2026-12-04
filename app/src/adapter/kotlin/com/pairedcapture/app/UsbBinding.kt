@@ -142,6 +142,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     openTimeout?.let(connectionHandler::removeCallbacks)
                     openTimeout = null
                     callbackGate.stopped(callbackSession, callbackGeneration)
+                    val failedCamera = expectedCamera
                     if (camera === expectedCamera && activeDeviceId == expectedDeviceId) {
                         camera = null
                         activeDeviceId = null
@@ -150,8 +151,12 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                         generation.incrementAndGet()
                     }
                     emit(Stage.START, Code.STREAM_START_FAILED, msg ?: "AUSBC camera open failed")
-                    // Give libuvc time to unwind before attempting a fresh enumeration/open.
-                    scheduleDeviceSelection(1_000L)
+                    // Close the failed native camera outside its state callback, then retry
+                    // discovery after libuvc has had time to release the USB interface.
+                    connectionHandler.postDelayed({
+                        try { failedCamera.closeCamera() } catch (_: Exception) { }
+                        scheduleDeviceSelection(750L)
+                    }, 250L)
                 }
             }
         }
