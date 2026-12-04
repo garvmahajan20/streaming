@@ -9,6 +9,7 @@ import android.graphics.YuvImage
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.view.Surface
+import android.view.WindowManager
 import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.FocusMeteringAction
@@ -110,12 +111,15 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
                     val analysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
+                    val targetRotation = currentDisplayRotation()
+                    val stillSize = if (targetRotation == Surface.ROTATION_0 || targetRotation == Surface.ROTATION_180)
+                        Size(RGB_STILL_HEIGHT, RGB_STILL_WIDTH) else Size(RGB_STILL_WIDTH, RGB_STILL_HEIGHT)
                     val capture = ImageCapture.Builder()
-                        // Request a landscape output to match the E8's 320x240 raster regardless
-                        // of the phone's portrait display orientation.
-                        .setTargetRotation(Surface.ROTATION_90)
+                        // Keep the still upright in the phone's current orientation. The prior
+                        // fixed landscape target rotated portrait captures when saving/sharing.
+                        .setTargetRotation(targetRotation)
                         .setResolutionSelector(ResolutionSelector.Builder()
-                            .setResolutionStrategy(ResolutionStrategy(Size(RGB_STILL_WIDTH, RGB_STILL_HEIGHT),
+                            .setResolutionStrategy(ResolutionStrategy(stillSize,
                                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
                             .build())
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -240,6 +244,7 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
     suspend fun captureStillFrame(sessionId: String): PreviewFrame {
         val capture = imageCapture
             ?: throw IllegalStateException("PhoneCameraRgbSource ImageCapture is not bound")
+        capture.targetRotation = currentDisplayRotation()
         val requestGeneration = generation.get()
         if (activeSessionId != sessionId || requestGeneration <= 0L) {
             throw IllegalStateException("PhoneCameraRgbSource session mismatch")
@@ -329,6 +334,10 @@ internal class PhoneCameraRgbSource(context: Context, private val onAnalysisFail
         check(yuvImage.compressToJpeg(Rect(0, 0, nv21.width, nv21.height), 85, out)) { "YUV conversion failed" }
         return ConvertedJpeg(out.toByteArray(), nv21.width, nv21.height)
     }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int =
+        (appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
 }
 
 internal object CameraPermission {

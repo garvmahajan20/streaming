@@ -1,5 +1,7 @@
 package com.pairedcapture.app
 
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.content.Context
 import android.content.BroadcastReceiver
 import android.content.Intent
@@ -20,6 +22,7 @@ import com.jiangdg.ausbc.camera.bean.CameraRequest
 import com.jiangdg.usb.USBMonitor
 import com.streaming.capture.api.*
 import java.util.UUID
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -606,7 +609,10 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
     }
 
-    private companion object { const val MAX_USB_PERMISSION_ATTEMPTS = 2 }
+    private companion object {
+        const val MAX_USB_PERMISSION_ATTEMPTS = 2
+        const val THERMAL_JPEG_QUALITY = 95
+    }
 
     override suspend fun startPhoneCamera(sessionId: String) {
         if (sessionId != session) return
@@ -771,7 +777,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     SystemClock.elapsedRealtimeNanos())
                 check(session == activeSession && generation.get() == activeGeneration) { "Source generation changed during paired acquisition" }
                 val (visibleWidth, visibleHeight) = validated.visible.format.orientedDimensions()
-                "Genuine originals acquired then discarded; request=${validated.captureRequestId}; " +
+                "Genuine source frames acquired; NV21 thermal callback converted to a disposable JPEG; " +
+                    "request=${validated.captureRequestId}; " +
                     "thermal=${validated.thermal.format.encoding} ${validated.thermal.format.width}x${validated.thermal.format.height} " +
                     "age=${validated.thermalAgeNanos} ns; visible=${validated.visible.format.encoding} encoded=" +
                     "${validated.visible.format.width}x${validated.visible.format.height}, " +
@@ -806,10 +813,41 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             throw captureError(Code.PAIR_UNAVAILABLE, "Stale shutter pair: USB frame age=${thermalAge.millis()}, phone still age=${visibleAge.millis()}, maximum=600 ms")
         val offset = kotlin.math.abs(thermalAge - visibleAge)
         if (offset > 100_000_000L) throw captureError(Code.PAIR_TOO_FAR_APART, "Frame arrival times differ by ${offset / 1_000_000} ms")
-        return CapturePair(thermal.original("AUSBC decoded UVC callback - NV21"),
+        val thermalJpeg = try { thermal.asThermalJpegDerivative() }
+        catch (error: Exception) {
+            throw CaptureException(DiagnosticEvent(Stage.CAPTURE, Code.FRAME_DECODE_FAILED, activeSession, null,
+                "Could not convert the genuine NV21 thermal callback into a JPEG for storage/sharing: " +
+                    (error.message ?: error.javaClass.simpleName), Feed.THERMAL).withTrace(error), error)
+        }
+        return CapturePair(thermalJpeg,
             visible.original("CameraX ImageCapture - JPEG", AcquisitionType.CAMERAX_STILL), activeSession,
             java.time.Instant.now(), PairMethod.NEAREST_FRESH, offset, thermalAge, visibleAge,
             captureRequestId = requestId)
+    }
+
+    private fun PreviewFrame.asThermalJpegDerivative(): OriginalImage {
+        check(feed == Feed.THERMAL && format.encoding.equals("NV21", ignoreCase = true)) {
+            "Thermal capture must originate from an NV21 UVC callback"
+        }
+        val width = format.width
+        val height = format.height
+        check(width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0) { "Invalid NV21 dimensions ${width}x${height}" }
+        val sourceBytes = pixels.copy()
+        check(sourceBytes.size.toLong() == width.toLong() * height * 3 / 2) {
+            "NV21 callback length ${sourceBytes.size} does not match ${width}x${height}"
+        }
+        val output = ByteArrayOutputStream()
+        check(YuvImage(sourceBytes, android.graphics.ImageFormat.NV21, width, height, null)
+            .compressToJpeg(Rect(0, 0, width, height), THERMAL_JPEG_QUALITY, output)) {
+            "Android YuvImage refused the NV21 thermal frame"
+        }
+        val jpeg = output.toByteArray()
+        check(jpeg.size > 4 && jpeg[0] == 0xFF.toByte() && jpeg[1] == 0xD8.toByte()) {
+            "Thermal conversion returned malformed JPEG data"
+        }
+        return original("AUSBC UVC callback NV21 converted to JPEG (quality=$THERMAL_JPEG_QUALITY)")
+            .copy(bytes = OwnedBytes(jpeg), format = ImageFormat("JPEG", width, height, format.orientationDegrees),
+                filename = "thermal.jpg", acquisitionType = AcquisitionType.DISPLAY_DERIVATIVE)
     }
 
     override fun isCapturePairCurrent(pair: CapturePair): Boolean =
