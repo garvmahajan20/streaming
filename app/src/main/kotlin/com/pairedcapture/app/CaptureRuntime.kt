@@ -189,19 +189,29 @@ internal suspend fun <T> withCameraDeadline(timeoutMillis: Long, operation: Stri
 
 internal object CameraStillPayload {
     fun validate(bytes: ByteArray, imageWidth: Int, imageHeight: Int, decodedWidth: Int, decodedHeight: Int,
-        expectedWidth: Int = RGB_STILL_WIDTH, expectedHeight: Int = RGB_STILL_HEIGHT): ByteArray {
+        orientationDegrees: Int = 0, expectedWidth: Int = RGB_STILL_WIDTH,
+        expectedHeight: Int = RGB_STILL_HEIGHT): ByteArray {
         require(bytes.size > 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
             "ImageCapture JPEG payload is malformed"
         }
         require(imageWidth > 0 && imageHeight > 0 && decodedWidth == imageWidth && decodedHeight == imageHeight) {
             "ImageCapture dimensions do not match JPEG payload"
         }
-        require(imageWidth == expectedWidth && imageHeight == expectedHeight) {
-            "ImageCapture returned ${imageWidth}x${imageHeight}; requested ${expectedWidth}x${expectedHeight} for E8 pairing"
+        require(orientationDegrees in setOf(0, 90, 180, 270)) {
+            "ImageCapture returned unsupported JPEG rotation $orientationDegrees degrees"
+        }
+        val orientedWidth = if (orientationDegrees == 90 || orientationDegrees == 270) imageHeight else imageWidth
+        val orientedHeight = if (orientationDegrees == 90 || orientationDegrees == 270) imageWidth else imageHeight
+        require(orientedWidth == expectedWidth && orientedHeight == expectedHeight) {
+            "ImageCapture returned encoded ${imageWidth}x${imageHeight} at ${orientationDegrees} degrees " +
+                "(oriented ${orientedWidth}x${orientedHeight}); requested ${expectedWidth}x${expectedHeight} for E8 pairing"
         }
         return bytes.copyOf()
     }
 }
+
+internal fun ImageFormat.orientedDimensions(): Pair<Int, Int> =
+    if (orientationDegrees == 90 || orientationDegrees == 270) height to width else width to height
 
 internal object SourceFrameEligibility {
     fun matches(expectedSession: String, expectedGeneration: Long,
@@ -231,7 +241,7 @@ internal suspend fun requestCameraStill(session: String, sourceGeneration: Long,
             result.fold(onSuccess = { still ->
                 try {
                     val bytes = CameraStillPayload.validate(still.bytes, still.width, still.height,
-                        still.decodedWidth, still.decodedHeight)
+                        still.decodedWidth, still.decodedHeight, still.orientationDegrees)
                     continuation.resume(PreviewFrame(
                         pixels = OwnedBytes(bytes), feed = Feed.VISIBLE,
                         format = ImageFormat("JPEG", still.width, still.height, still.orientationDegrees),
