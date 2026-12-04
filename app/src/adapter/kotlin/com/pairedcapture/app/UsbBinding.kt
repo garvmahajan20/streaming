@@ -114,20 +114,44 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     connectionHandler.postDelayed(timeout, UVC_FIRST_FRAME_TIMEOUT_MILLIS)
                 }
                 ICameraStateCallBack.State.CLOSED -> {
+                    // A UVC stream can close without a reliable USB detach callback. Release
+                    // every reference that would otherwise make discovery think this camera
+                    // is still active when the OTG device is re-attached.
                     opened = false
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
+                    openTimeout?.let(connectionHandler::removeCallbacks)
+                    openTimeout = null
                     callbackGate.stopped(callbackSession, callbackGeneration)
+                    if (camera === expectedCamera && activeDeviceId == expectedDeviceId) {
+                        camera = null
+                        activeDeviceId = null
+                        latestThermal = null
+                        streamReadiness = null
+                        generation.incrementAndGet()
+                    }
                     publishState(Stage.DISCONNECTED, capabilities = state.value.capabilities.copy(thermalLive = false))
+                    scheduleDeviceSelection(750L)
                 }
                 ICameraStateCallBack.State.ERROR -> {
                     opened = false
                     callbackDeduplicator.finishConnection(expectedDeviceId)
                     firstFrameTimeout?.let(connectionHandler::removeCallbacks)
                     firstFrameTimeout = null
+                    openTimeout?.let(connectionHandler::removeCallbacks)
+                    openTimeout = null
                     callbackGate.stopped(callbackSession, callbackGeneration)
+                    if (camera === expectedCamera && activeDeviceId == expectedDeviceId) {
+                        camera = null
+                        activeDeviceId = null
+                        latestThermal = null
+                        streamReadiness = null
+                        generation.incrementAndGet()
+                    }
                     emit(Stage.START, Code.STREAM_START_FAILED, msg ?: "AUSBC camera open failed")
+                    // Give libuvc time to unwind before attempting a fresh enumeration/open.
+                    scheduleDeviceSelection(1_000L)
                 }
             }
         }
