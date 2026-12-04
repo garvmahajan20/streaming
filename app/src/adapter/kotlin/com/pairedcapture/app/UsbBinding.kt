@@ -1,9 +1,14 @@
 package com.pairedcapture.app
 
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.app.PendingIntent
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.SystemClock
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.jiangdg.ausbc.MultiCameraClient
@@ -44,6 +49,38 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     private data class PendingConnection(val session: String, val generation: Long, val deviceId: Int,
         val requestedAtElapsedMillis: Long)
     private val pendingConnections = java.util.concurrent.ConcurrentHashMap<Int, PendingConnection>()
+    private val permissionAttempts = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    private val deniedPermissionDevices = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private val usbPermissionAction = "${appContext.packageName}.USB_PERMISSION.${UUID.randomUUID()}"
+    @Volatile private var permissionReceiverRegistered = false
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != usbPermissionAction) return
+            val device = usbDeviceFromPermissionIntent(intent)
+            val id = device?.deviceId ?: return
+            val pending = pendingConnections[id] ?: return
+            if (pending.session != session || pending.generation != generation.get() || stopped) return
+            if (!intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) || !usbManager.hasPermission(device)) {
+                pendingConnections.remove(id, pending)
+                callbackDeduplicator.clear(id)
+                deniedPermissionDevices.add(id)
+                publishState(Stage.PERMISSION, usb = state.value.usb.copy(permission = "Denied"))
+                emit(Stage.PERMISSION, Code.USB_PERMISSION_DENIED,
+                    "Android USB access was denied for UVC device $id. Allow the USB prompt, then use Retry.")
+                return
+            }
+            // AUSBC remains the sole UVC owner. Since Android has granted access, AUSBC takes its
+            // direct hasPermission path and creates the control block without its API-34 immutable PI.
+            try {
+                client.requestPermission(device)
+            } catch (error: Exception) {
+                pendingConnections.remove(id, pending)
+                callbackDeduplicator.clear(id)
+                emit(Stage.PERMISSION, Code.USB_PERMISSION_REQUEST_FAILED,
+                    "AUSBC could not continue after Android granted USB access: ${error.message ?: error.javaClass.simpleName}", cause = error)
+            }
+        }
+    }
     private val callbackDeduplicator = UsbCallbackDeduplicator()
     private val connectionHandler = Handler(Looper.getMainLooper())
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -203,6 +240,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             if (attachIntentDevice?.deviceId == id) attachIntentDevice = null
             callbackDeduplicator.clear(id)
             pendingConnections.remove(id)
+            permissionAttempts.remove(id)
+            deniedPermissionDevices.remove(id)
             if (selectedDeviceId == id) selectedDeviceId = null
             if (id == activeDeviceId) {
                 val oldCamera = camera
@@ -228,6 +267,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             callbackDeduplicator.permissionResolved(selected.deviceId)
             if (pending.session != session || pending.generation != generation.get() ||
                 selected.deviceId != selectedDeviceId || selected.deviceId != pending.deviceId) return
+            permissionAttempts.remove(selected.deviceId)
+            deniedPermissionDevices.remove(selected.deviceId)
             if (camera != null || !callbackDeduplicator.beginConnection(selected.deviceId)) return
             try {
                 callbackGate.begin(pending.session, pending.generation)
@@ -292,6 +333,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             val pending = pendingConnections.remove(id)
             callbackDeduplicator.permissionResolved(id)
             if (pending != null && pending.session == session && pending.generation == generation.get()) {
+                deniedPermissionDevices.add(id)
                 publishState(Stage.PERMISSION, permission = "Cancelled")
                 emit(Stage.PERMISSION, Code.USB_PERMISSION_DENIED, "AUSBC permission request cancelled for USB device $id. Retry and respond to the Android prompt.")
             }
@@ -348,6 +390,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         stopped = false
         val activeSession = "capture-${UUID.randomUUID()}"
         automaticFrameRecoveries = 0
+        permissionAttempts.clear()
+        deniedPermissionDevices.clear()
         session = activeSession
         val activeGeneration = generation.incrementAndGet()
         connectionStartedNanos = SystemClock.elapsedRealtimeNanos()
@@ -361,12 +405,31 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         if (!appContext.packageManager.hasSystemFeature("android.hardware.usb.host")) {
             emit(Stage.ENUMERATION, Code.USB_HOST_UNAVAILABLE, "This Android device does not declare USB host support")
         }
+        ensurePermissionReceiverRegistered()
         client.register()
-        discoverAndRequestDevice()
         scheduleUsbHealthPoll()
-        if (phone.hasCameraPermission()) startPhoneCamera(activeSession)
-        else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source", Feed.VISIBLE)
+        if (phone.hasCameraPermission()) {
+            startPhoneCamera(activeSession)
+            discoverAndRequestDevice()
+        } else {
+            publishState(Stage.PERMISSION, usb = state.value.usb.copy(permission = "Waiting for CAMERA permission"))
+            emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED,
+                "Android Camera permission is required for rear RGB and before Android can grant USB camera access", Feed.VISIBLE)
+        }
     }
+
+    private fun ensurePermissionReceiverRegistered() {
+        if (permissionReceiverRegistered) return
+        val filter = IntentFilter(usbPermissionAction)
+        if (Build.VERSION.SDK_INT >= 33) appContext.registerReceiver(usbPermissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") appContext.registerReceiver(usbPermissionReceiver, filter)
+        permissionReceiverRegistered = true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun usbDeviceFromPermissionIntent(intent: Intent): UsbDevice? =
+        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        else intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as? UsbDevice
 
     private fun enumerateDevices(): List<UsbDevice> = (client.getDeviceList().orEmpty() + usbManager.deviceList.values +
         listOfNotNull(attachIntentDevice))
@@ -410,8 +473,14 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
             val connectionAgeMillis = if (connectionStartedNanos == 0L) 0L
                 else (now - connectionStartedNanos).coerceAtLeast(0L) / 1_000_000L
             val deviceVisible = runCatching { enumerateDevices().any(::isVideoDevice) }.getOrDefault(false)
+            if (!phone.hasCameraPermission()) {
+                scheduleUsbHealthPoll()
+                return@Runnable
+            }
             when (UsbHealthPolicy.action(deviceVisible, camera != null, opened,
-                    pendingConnections.isNotEmpty(), connectionAgeMillis, frameAgeMillis)) {
+                    pendingConnections.isNotEmpty(), connectionAgeMillis, frameAgeMillis,
+                    retryPermission = selectedDeviceId?.let { id -> id !in deniedPermissionDevices &&
+                        (permissionAttempts[id] ?: 0) < MAX_USB_PERMISSION_ATTEMPTS } ?: true)) {
                 UsbHealthAction.NONE -> Unit
                 UsbHealthAction.DISCOVER -> discoverAndRequestDevice()
                 UsbHealthAction.RESTART_STREAM -> {
@@ -450,6 +519,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     }
 
     private fun discoverAndRequestDevice() {
+        if (!phone.hasCameraPermission()) return
         val devices = try { enumerateDevices() } catch (error: Exception) {
             emit(Stage.ENUMERATION, Code.USB_ENUMERATION_FAILED,
                 "Reading the Android/AUSBC USB inventory failed: ${error.message ?: error.javaClass.simpleName}", cause = error)
@@ -464,30 +534,39 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 selectedDeviceId = device.deviceId
                 publishState(state.value.stage, usb = state.value.usb.copy(selectedDeviceId = device.deviceId,
                     vendorId = device.vendorId, productId = device.productId))
-                if (camera?.let { activeDeviceId == device.deviceId } == true ||
+                if (device.deviceId in deniedPermissionDevices ||
+                    (permissionAttempts[device.deviceId] ?: 0) >= MAX_USB_PERMISSION_ATTEMPTS ||
+                    camera?.let { activeDeviceId == device.deviceId } == true ||
                     !callbackDeduplicator.beginPermission(device.deviceId)) return
                 val activeSession = session ?: run { callbackDeduplicator.clear(device.deviceId); return }
                 val activeGeneration = generation.get()
                 val pending = PendingConnection(activeSession, activeGeneration, device.deviceId,
                     SystemClock.elapsedRealtime())
                 pendingConnections[device.deviceId] = pending
+                permissionAttempts.merge(device.deviceId, 1) { attempts, one -> attempts + one }
                 publishState(Stage.PERMISSION, usb = state.value.usb.copy(vendorId = device.vendorId,
-                    productId = device.productId, permission = if (usbManager.hasPermission(device)) "Granted" else "Requesting AUSBC permission"))
+                    productId = device.productId, permission = if (usbManager.hasPermission(device)) "Granted" else "Requesting Android USB permission"))
                 try {
-                    client.requestPermission(device)
+                    if (usbManager.hasPermission(device)) client.requestPermission(device)
+                    else {
+                        val permissionIntent = Intent(usbPermissionAction).setPackage(appContext.packageName)
+                        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                        val pendingIntent = PendingIntent.getBroadcast(appContext, device.deviceId, permissionIntent, flags)
+                        usbManager.requestPermission(device, pendingIntent)
+                    }
                     connectionHandler.postDelayed({
                         if (pendingConnections[device.deviceId] == pending && generation.get() == activeGeneration &&
                             session == activeSession && !stopped) {
+                            pendingConnections.remove(device.deviceId, pending)
+                            callbackDeduplicator.clear(device.deviceId)
                             if (usbManager.hasPermission(device)) {
-                                // Permission may have been granted by Android but AUSBC missed its
-                                // callback while the attach chooser was launching the Activity.
-                                pendingConnections.remove(device.deviceId, pending)
-                                callbackDeduplicator.permissionResolved(device.deviceId)
+                                // A granted permission with no connect callback is an AUSBC startup
+                                // timeout; health polling may make one bounded fresh attempt.
                                 emit(Stage.PERMISSION, Code.USB_PERMISSION_PENDING,
-                                    "USB permission is granted but AUSBC did not attach after 15 seconds; rediscovering ${selection.candidate.diagnosticLabel()}.")
-                                discoverAndRequestDevice()
+                                    "Android USB permission is granted, but AUSBC did not connect within 15 seconds for ${selection.candidate.diagnosticLabel()}; retrying once.")
                             } else emit(Stage.PERMISSION, Code.USB_PERMISSION_PENDING,
-                                "No AUSBC permission/connection callback after 15 seconds for ${selection.candidate.diagnosticLabel()}. Check the Android USB prompt, then retry.")
+                                "Android USB permission did not resolve within 15 seconds for ${selection.candidate.diagnosticLabel()}; request lock released for one retry.")
                         }
                     }, 15_000L)
                 } catch (error: Exception) {
@@ -527,6 +606,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
     }
 
+    private companion object { const val MAX_USB_PERMISSION_ATTEMPTS = 2 }
+
     override suspend fun startPhoneCamera(sessionId: String) {
         if (sessionId != session) return
         try {
@@ -553,6 +634,11 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     override suspend fun resumeUsbConnection() {
         if (stopped || session == null || !resumeInProgress.compareAndSet(false, true)) return
         try {
+            if (!phone.hasCameraPermission()) return
+            if (camera == null && pendingConnections.isEmpty()) {
+                discoverAndRequestDevice()
+                return
+            }
             val nowMillis = SystemClock.elapsedRealtime()
             val pending = selectedDeviceId?.let(pendingConnections::get)
             val permissionAge = pending?.let { (nowMillis - it.requestedAtElapsedMillis).coerceAtLeast(0L) }
@@ -739,6 +825,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         healthPoll = null
         firstFrameTimeout = null
         clearPendingPermissions()
+        permissionAttempts.clear()
+        deniedPermissionDevices.clear()
         callbackDeduplicator.clearAll()
         selectedDeviceId = null
         attachIntentDevice = null
@@ -748,14 +836,22 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         activeDeviceId = null
         opened = false
         client.unRegister()
+        unregisterPermissionReceiver()
         mutableState.value = E8State(SourceMode.USB, usb = state.value.usb.copy(permission = "Unknown", selectedDeviceId = null))
     }
 
     override fun shutdown() {
         connectionHandler.removeCallbacksAndMessages(null)
         recoveryScope.cancel()
+        unregisterPermissionReceiver()
         phone.shutdown()
         client.destroy()
+    }
+
+    private fun unregisterPermissionReceiver() {
+        if (!permissionReceiverRegistered) return
+        runCatching { appContext.unregisterReceiver(usbPermissionReceiver) }
+        permissionReceiverRegistered = false
     }
 
     private fun isVideoDevice(device: UsbDevice): Boolean =
