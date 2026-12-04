@@ -202,9 +202,12 @@ internal object CameraStillPayload {
         }
         val orientedWidth = if (orientationDegrees == 90 || orientationDegrees == 270) imageHeight else imageWidth
         val orientedHeight = if (orientationDegrees == 90 || orientationDegrees == 270) imageWidth else imageHeight
-        require(orientedWidth == expectedWidth && orientedHeight == expectedHeight) {
+        val matchesPairResolution = (orientedWidth == expectedWidth && orientedHeight == expectedHeight) ||
+            (orientedWidth == expectedHeight && orientedHeight == expectedWidth)
+        require(matchesPairResolution) {
             "ImageCapture returned encoded ${imageWidth}x${imageHeight} at ${orientationDegrees} degrees " +
-                "(oriented ${orientedWidth}x${orientedHeight}); requested ${expectedWidth}x${expectedHeight} for E8 pairing"
+                "(oriented ${orientedWidth}x${orientedHeight}); expected a ${expectedWidth}x${expectedHeight} " +
+                "raster in the phone's current orientation"
         }
         return bytes.copyOf()
     }
@@ -273,7 +276,11 @@ internal object PairedCaptureValidation {
             pair.thermal.source != Feed.THERMAL || pair.visible.source != Feed.VISIBLE -> "Unexpected image channel"
             usb && pair.thermal.sourceIdentity != PhysicalSourceId.FLIR_E8_THERMAL_UVC -> "Unexpected USB thermal source"
             usb && pair.visible.sourceIdentity != PhysicalSourceId.ANDROID_PHONE_REAR_CAMERA_RGB -> "Unexpected rear RGB source"
-            usb && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD -> "Thermal image is not a USB callback"
+            usb && pair.thermal.acquisitionType != AcquisitionType.UVC_CALLBACK_PAYLOAD &&
+                !(pair.thermal.acquisitionType == AcquisitionType.DISPLAY_DERIVATIVE &&
+                    pair.thermal.format.encoding.equals("JPEG", ignoreCase = true) &&
+                    pair.thermal.cameraMode.startsWith("AUSBC UVC callback NV21 converted to JPEG")) ->
+                "Thermal image is neither a USB callback payload nor its recorded JPEG derivative"
             usb && pair.visible.acquisitionType != AcquisitionType.CAMERAX_STILL -> "RGB image is not a CameraX still"
             usb && (pair.thermal.sessionId != expectedSession || pair.visible.sessionId != expectedSession) -> "Image session mismatch"
             usb && (pair.thermal.sourceGeneration <= 0 || pair.visible.sourceGeneration <= 0) -> "Missing source generation"
