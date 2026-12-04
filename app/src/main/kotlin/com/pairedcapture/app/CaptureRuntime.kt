@@ -137,15 +137,21 @@ internal object UsbHealthPolicy {
     }
 }
 
-internal interface UsbAttachSession { fun onUsbAttachObserved() }
+internal interface UsbAttachSession {
+    fun onUsbAttachObserved(device: android.hardware.usb.UsbDevice? = null)
+}
 
-internal class UsbAttachRescanState {
-    private var pending = false
-    @Synchronized fun markPending() { pending = true }
-    @Synchronized fun consumePending(): Boolean {
-        if (!pending) return false
-        pending = false
-        return true
+internal data class PendingUsbAttach<T>(val device: T?)
+
+internal class UsbAttachRescanState<T> {
+    private var pending: PendingUsbAttach<T>? = null
+    @Synchronized fun markPending(device: T? = null) {
+        pending = PendingUsbAttach(device ?: pending?.device)
+    }
+    @Synchronized fun consumePending(): PendingUsbAttach<T>? {
+        val result = pending
+        pending = null
+        return result
     }
 }
 
