@@ -27,6 +27,9 @@ import kotlinx.coroutines.flow.filter
 
 internal fun createUsbSource(context: Context): E8Source = AusbcE8Source(context)
 private const val UVC_FIRST_FRAME_TIMEOUT_MILLIS = 8_000L
+private const val UVC_RECOVERY_HEALTH_INTERVAL_MILLIS = 1_500L
+private const val UVC_RECOVERY_STALL_TIMEOUT_NANOS = 5_000_000_000L
+private const val UVC_RECOVERY_MAX_RETRY_DELAY_MILLIS = 4_000L
 
 /** AUSBC is the sole USB owner: it handles discovery, permission, UVC negotiation and native streaming. */
 private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, PhoneCameraSession, SourceShutdown,
@@ -40,10 +43,14 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
     private val callbackDeduplicator = UsbCallbackDeduplicator()
     private val connectionHandler = Handler(Looper.getMainLooper())
     private var scheduledSelection: Runnable? = null
+    @Volatile private var recoveryPoll: Runnable? = null
+    @Volatile private var recoveryAttempt = 0
     @Volatile private var firstFrameTimeout: Runnable? = null
     private var openTimeout: Runnable? = null
     @Volatile private var candidateInventory: List<String> = emptyList()
     private val lastPhoneAnalysisFailure = AtomicLong(0L)
+    @Volatile private var lastRecoveryInventoryDetail: String? = null
+    @Volatile private var lastRecoveryInventoryEventMillis = 0L
     private val phone = PhoneCameraRgbSource(appContext) { error ->
         val now = SystemClock.elapsedRealtime()
         val previous = lastPhoneAnalysisFailure.get()
@@ -305,6 +312,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                     "AUSBC delivered decoded NV21 UVC callback bytes; radiometric samples and calibrated temperatures are not established")
             }
             latestThermal = frame
+            recoveryAttempt = 0
             thermalFrames.tryEmit(frame)
         }
     }
@@ -327,6 +335,7 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         }
         client.register()
         discoverAndRequestDevice()
+        scheduleRecoveryPoll(UVC_RECOVERY_HEALTH_INTERVAL_MILLIS)
         if (phone.hasCameraPermission()) startPhoneCamera(activeSession)
         else emit(Stage.PERMISSION, Code.PHONE_CAMERA_PERMISSION_REQUIRED, "Grant camera permission to start the Android rear RGB source", Feed.VISIBLE)
     }
@@ -354,7 +363,74 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         connectionHandler.postDelayed(task, delayMillis)
     }
 
-    private fun discoverAndRequestDevice() {
+    /**
+     * AUSBC attach/detach callbacks are not guaranteed to arrive for every OTG reconnect.
+     * Keep a lightweight session-scoped watchdog running so a late USB enumeration or a
+     * stalled UVC callback stream can recover without requiring the user to restart the app.
+     */
+    private fun scheduleRecoveryPoll(delayMillis: Long) {
+        if (stopped || session == null) return
+        recoveryPoll?.let(connectionHandler::removeCallbacks)
+        val task = Runnable {
+            recoveryPoll = null
+            if (stopped || session == null) return@Runnable
+            val now = SystemClock.elapsedRealtimeNanos()
+            val latest = latestThermal
+            val lastFrameAge = latest?.timing?.ageAt(now)
+            val hasFreshFrame = latest != null && latest.session == session &&
+                latest.sourceGeneration == generation.get() &&
+                lastFrameAge != null && lastFrameAge <= UVC_RECOVERY_STALL_TIMEOUT_NANOS
+
+            if (camera != null && opened && hasFreshFrame) {
+                recoveryAttempt = 0
+                scheduleRecoveryPoll(UVC_RECOVERY_HEALTH_INTERVAL_MILLIS)
+                return@Runnable
+            }
+
+            val cameraNeedsRestart = camera != null && (
+                (latest != null && !hasFreshFrame) ||
+                    (latest == null && connectionStartedNanos > 0L &&
+                        now - connectionStartedNanos > UVC_RECOVERY_STALL_TIMEOUT_NANOS * 2)
+                )
+            if (cameraNeedsRestart) {
+                val failedCamera = camera
+                val failedDeviceId = activeDeviceId
+                generation.incrementAndGet()
+                callbackGate.invalidate()
+                camera = null
+                activeDeviceId = null
+                opened = false
+                latestThermal = null
+                streamReadiness = null
+                firstFrameTimeout?.let(connectionHandler::removeCallbacks)
+                firstFrameTimeout = null
+                openTimeout?.let(connectionHandler::removeCallbacks)
+                openTimeout = null
+                failedDeviceId?.let {
+                    callbackDeduplicator.clear(it)
+                    pendingConnections.remove(it)
+                }
+                publishState(Stage.DISCONNECTED,
+                    capabilities = state.value.capabilities.copy(thermalLive = false),
+                    usb = state.value.usb.copy(permission = "Unknown"))
+                emit(Stage.DISCONNECTED, Code.USB_DISCONNECTED,
+                    "Thermal callback stream became stale; releasing the UVC camera and retrying USB discovery")
+                try { failedCamera?.closeCamera() } catch (_: Exception) { }
+            }
+
+            val delay = minOf(
+                UVC_RECOVERY_HEALTH_INTERVAL_MILLIS * (1L shl recoveryAttempt.coerceAtMost(2)),
+                UVC_RECOVERY_MAX_RETRY_DELAY_MILLIS
+            )
+            recoveryAttempt = (recoveryAttempt + 1).coerceAtMost(3)
+            discoverAndRequestDevice(fromRecovery = true)
+            scheduleRecoveryPoll(delay)
+        }
+        recoveryPoll = task
+        connectionHandler.postDelayed(task, delayMillis)
+    }
+
+    private fun discoverAndRequestDevice(fromRecovery: Boolean = false) {
         val devices = try { enumerateDevices() } catch (error: Exception) {
             emit(Stage.ENUMERATION, Code.USB_ENUMERATION_FAILED,
                 "Reading the Android/AUSBC USB inventory failed: ${error.message ?: error.javaClass.simpleName}", cause = error)
@@ -406,8 +482,13 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
                 selectedDeviceId = null
                 publishState(Stage.ENUMERATION, usb = state.value.usb.copy(selectedDeviceId = null, permission = "Not requested"))
                 val hasUsbDevices = devices.isNotEmpty()
-                emit(Stage.ENUMERATION, if (hasUsbDevices) Code.USB_DEVICE_UNRECOGNIZED else Code.USB_NO_DEVICE,
-                    "${selection.reason}; candidates=${candidateInventory.joinToString()}")
+                val detail = "${selection.reason}; candidates=${candidateInventory.joinToString()}"
+                if (!fromRecovery || detail != lastRecoveryInventoryDetail ||
+                    SystemClock.elapsedRealtime() - lastRecoveryInventoryEventMillis >= 15_000L) {
+                    emit(Stage.ENUMERATION, if (hasUsbDevices) Code.USB_DEVICE_UNRECOGNIZED else Code.USB_NO_DEVICE, detail)
+                    lastRecoveryInventoryDetail = detail
+                    lastRecoveryInventoryEventMillis = SystemClock.elapsedRealtime()
+                }
             }
         }
     }
@@ -587,6 +668,8 @@ private class AusbcE8Source(context: Context) : E8Source, SourceDiagnostics, Pho
         streamReadiness = null
         connectionHandler.removeCallbacksAndMessages(null)
         scheduledSelection = null
+        recoveryPoll = null
+        recoveryAttempt = 0
         firstFrameTimeout = null
         clearPendingPermissions()
         callbackDeduplicator.clearAll()
